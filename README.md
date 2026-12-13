@@ -4,7 +4,7 @@ MyGeoPDF is a QGIS plugin that georeferences vector and scanned PDF maps from th
 
 ## Install
 
-This package targets **QGIS 4.0.3 on Windows x64** with QGIS's bundled Python 3.12. In the QGIS Plugin Manager, choose **Install from ZIP** and select `MyGeoPDF-0.1.12.zip` without extracting it. Open MyGeoPDF from the QGIS toolbar.
+This package targets **QGIS 4.0.3 on Windows x64** with QGIS's bundled Python 3.12. In the QGIS Plugin Manager, choose **Install from ZIP** and select `MyGeoPDF-0.1.13.zip` without extracting it. Open MyGeoPDF from the QGIS toolbar.
 
 ## Quick start
 
