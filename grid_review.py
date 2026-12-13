@@ -1,3 +1,4 @@
+from .language import system_text
 """Qt editor for detected longitude and latitude grid lines."""
 import math
 import re
@@ -776,8 +777,8 @@ class GridReview(Captions,QDialog):
         for crs in options:
             if self.select_crs(crs):
                 return
-        QMessageBox.warning(self,tr("Непридатна система координат"),
-            tr("Оберіть двовимірну CRS, сумісну з підписами широти й довготи в градусах."))
+        QMessageBox.warning(self,system_text("Непридатна система координат"),
+            system_text("Оберіть двовимірну CRS, сумісну з підписами широти й довготи в градусах."))
 
     def set_projection_status(self,text,details="",tone="muted"):
         label=self.projection_status

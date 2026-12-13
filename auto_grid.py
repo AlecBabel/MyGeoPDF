@@ -234,16 +234,16 @@ def edge_jobs(page, frame, requested, outside=False):
 
 
 from .crs_autodetect import legend_reference,printed_crs_codes
-from .local_runtime import OCR_MODELS,tesseract_executable,ocr_command,available_ocr_languages
+from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages
 
 
 def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=False,flip=False,rotate_sides=False):
     from . import pdf_backend as fitz
     import numpy as np
     if exe is None:
-        exe=tesseract_executable()
+        exe=ocr_runtime()
     if not exe:
-        raise ValueError("Для OCR потрібен Tesseract та англійська модель eng.")
+        raise ValueError("OCR недоступне. Перевірте tesserocr у QPIP або наявність Tesseract.")
     issues=issues if issues is not None else []
     budget=deadline if deadline is not None else time.monotonic()+60
     from .ocr_parallel import run_ocr_windows
@@ -267,10 +267,10 @@ def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=
         return i,scale,pix.x,pix.y,pix.width,pix.height,rotation,view_width,view_height,axis_hint
 
     def command(filename):
-        return ocr_command(exe,"eng",tsv=True)
+        return ocr_command(exe,"eng",tsv=True,image=filename)
 
     jobs=enumerate(edge_jobs(page,frame,requested,outside))
-    for info,run in run_ocr_windows(jobs,render,command,budget,issues,image_stdin=True,cwd=OCR_MODELS):
+    for info,run in run_ocr_windows(jobs,render,command,budget,issues,image_stdin=not isinstance(exe,tuple),cwd=OCR_MODELS):
         i,scale,px,py,pw,ph,rotation,view_width,view_height,axis_hint=info
         if run.returncode:
             raw=run.stderr.decode("utf-8",errors="replace").casefold()
@@ -1229,14 +1229,14 @@ def detect_legend_reference(page,frame=None):
     if (initial[0] is not None and initial[1]=="визначено") or (
             initial[1]=="потрібно підтвердити" and printed_crs_codes(layer)):
         return (*initial,"текст PDF")
-    exe=tesseract_executable()
+    exe=ocr_runtime()
     if not exe:
         return (*initial,"текст PDF")
     try:
         langs=available_ocr_languages(exe)
     except (OSError,subprocess.TimeoutExpired):
         return (*initial,"текст PDF")
-    chosen=[lang for lang in ("ukr","eng","rus") if lang in langs]
+    chosen=map_ocr_languages(langs)
     if not chosen:
         return (*initial,"текст PDF")
     w,h=page.rect.width,page.rect.height
@@ -1253,42 +1253,49 @@ def detect_legend_reference(page,frame=None):
             pix=fitz.Pixmap(fitz.csGRAY,gray.shape[1],gray.shape[0],gray.tobytes(),False)
         pix.save(filename)
         return job
-    def command(filename):
-        return ocr_command(exe,"+".join(chosen))
     found={}
     ocr_datums=set()
     uncertain=False
     printed_conflict=False
     try:
-        for _,result in run_ocr_windows(patches,render,command,time.monotonic()+12,[],image_stdin=True,cwd=OCR_MODELS):
-            if result.returncode:
-                continue
-            recognized=result.stdout.decode("utf-8",errors="replace")
-            candidate,status=legend_reference(recognized)
-            source="OCR"
-            # On mixed PDFs the datum can be searchable text while the
-            # projection parameters exist only in the raster legend.
-            if status=="потрібно підтвердити" and initial[1]=="визначено лише систему підписів":
-                mixed,mixed_status=legend_reference(recognized,fallback_datum=initial[0])
-                if mixed_status=="визначено" and spatial_reference(mixed).IsProjected():
-                    candidate,status,source=mixed,mixed_status,"текст PDF + OCR"
-            elif status=="визначено лише систему підписів":
-                ocr_datums.add(candidate)
-                if initial[1]=="потрібно підтвердити":
-                    mixed,mixed_status=legend_reference(layer,fallback_datum=candidate)
+        primary=tuple(lang for lang in ("ukr","eng") if lang in langs)
+        passes=[primary] if primary else []
+        if not primary or set(primary)!=set(chosen):
+            passes.append(chosen)
+        for group in passes:
+            def command(filename):
+                return ocr_command(exe,"+".join(group),image=filename)
+            for _,result in run_ocr_windows(patches,render,command,time.monotonic()+12,[],image_stdin=not isinstance(exe,tuple),cwd=OCR_MODELS):
+                if result.returncode:
+                    continue
+                recognized=result.stdout.decode("utf-8",errors="replace")
+                candidate,status=legend_reference(recognized)
+                source="OCR"
+                # On mixed PDFs the datum can be searchable text while the
+                # projection parameters exist only in the raster legend.
+                if status=="потрібно підтвердити" and initial[1]=="визначено лише систему підписів":
+                    mixed,mixed_status=legend_reference(recognized,fallback_datum=initial[0])
                     if mixed_status=="визначено" and spatial_reference(mixed).IsProjected():
                         candidate,status,source=mixed,mixed_status,"текст PDF + OCR"
-            if candidate is not None and status=="визначено":
-                ref=spatial_reference(candidate)
-                equivalent=next((old for old in found if ref.IsSame(spatial_reference(old))),None)
-                if equivalent is None:
-                    found[candidate]=source
-                elif source=="OCR":
-                    found[equivalent]=source
-            elif status=="потрібно підтвердити":
-                uncertain=True
-                if printed_crs_codes(recognized):
-                    printed_conflict=True
+                elif status=="визначено лише систему підписів":
+                    ocr_datums.add(candidate)
+                    if initial[1]=="потрібно підтвердити":
+                        mixed,mixed_status=legend_reference(layer,fallback_datum=candidate)
+                        if mixed_status=="визначено" and spatial_reference(mixed).IsProjected():
+                            candidate,status,source=mixed,mixed_status,"текст PDF + OCR"
+                if candidate is not None and status=="визначено":
+                    ref=spatial_reference(candidate)
+                    equivalent=next((old for old in found if ref.IsSame(spatial_reference(old))),None)
+                    if equivalent is None:
+                        found[candidate]=source
+                    elif source=="OCR":
+                        found[equivalent]=source
+                elif status=="потрібно підтвердити":
+                    uncertain=True
+                    if printed_crs_codes(recognized):
+                        printed_conflict=True
+            if found or printed_conflict:
+                break
     except (RuntimeError,OSError,ValueError):
         return (*initial,"текст PDF")
     if len(found)==1 and not printed_conflict:
@@ -1517,14 +1524,16 @@ def _stop_worker(process):
     process.wait(timeout=3)
 
 
-def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=18,
+def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                       vector_timeout=14,worker_script=None):
     """Supervise native PDF rendering and OCR with separate wall-clock budgets."""
+    from . import pdf_backend
     with tempfile.TemporaryDirectory(prefix="geopdf-") as folder:
         root=Path(folder)
         script=worker_script or Path(__file__).with_name("worker_entry.py")
         opts={"creationflags":getattr(subprocess,"CREATE_NO_WINDOW",0)} if os.name=="nt" else {"start_new_session":True}
-        env={**os.environ,"TESSDATA_PREFIX":str(Path(__file__).with_name("tessdata")),"TMP":folder,"TEMP":folder,"TMPDIR":folder}
+        env=worker_environment({**os.environ,"TESSDATA_PREFIX":str(OCR_MODELS),"TMP":folder,"TEMP":folder,"TMPDIR":folder},
+                               pdf_backend._pymupdf if pdf_backend.NATIVE else None)
         def launch(raster=False):
             args=[os.environ.get("GEOPDF_WORKER_PYTHON",sys.executable),str(script),"--read-worker",str(pdf),folder]
             if raster:

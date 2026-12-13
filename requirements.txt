@@ -1,0 +1,2 @@
+PyMuPDF>=1.26.6
+tesserocr>=2.13.0

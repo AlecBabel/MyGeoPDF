@@ -1,5 +1,6 @@
 """Use optional MuPDF if present, otherwise QGIS's GDAL PDF driver."""
 import math
+_pymupdf=None
 try:
     from .local_runtime import import_pymupdf
     _pymupdf=import_pymupdf()
