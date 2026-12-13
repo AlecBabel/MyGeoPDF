@@ -8,6 +8,8 @@ import time
 
 from .local_runtime import absolute_executable
 
+from .local_runtime import absolute_executable
+
 
 def available_cpus():
     """Use every CPU available to the current process."""

@@ -5,6 +5,7 @@ import io
 import math
 import os
 import logging
+import logging
 import signal
 import sys
 import time
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .grid_worker_result import read_result, write_result
 from .grid_worker_result import read_result, write_result
 from .georef_export import (bounded_scale, render_page, rgb_from_pixmap, export_full_tiff,
                            LAMBERT_31, LAMBERT_LABEL, spatial_reference, projection_functions, crs_label)
@@ -235,6 +237,7 @@ def edge_jobs(page, frame, requested, outside=False):
 
 
 from .crs_autodetect import legend_reference,printed_crs_codes
+from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages,worker_python,windows_taskkill
 from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages,worker_python,windows_taskkill
 
 
@@ -1478,6 +1481,14 @@ def _log_legend_failure(reason):
         logging.getLogger(__name__).warning("%s",message)
     else:
         QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
+def _log_legend_failure(reason):
+    message=f"Optional CRS detection failed ({reason}). Grid coordinates were retained."
+    try:
+        from qgis.core import QgsMessageLog, Qgis
+    except ImportError:
+        logging.getLogger(__name__).warning("%s",message)
+    else:
+        QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
 
 
 def _grid_worker(pdf,folder,raster_only=False):
@@ -1492,7 +1503,9 @@ def _grid_worker(pdf,folder,raster_only=False):
     try:
         result=detect_grid(pdf,read_legend=False,progress=report,raster_only=raster_only)
         write_result(root/"grid.json",result,grid=True)
+        write_result(root/"grid.json",result,grid=True)
     except Exception as error:
+        write_result(root/"error.json",str(error))
         write_result(root/"error.json",str(error))
         return
     report("Визначення CRS за написами карти…")
@@ -1500,6 +1513,10 @@ def _grid_worker(pdf,folder,raster_only=False):
         from . import pdf_backend as fitz
         with fitz.open(pdf) as doc:
             result["legend_crs"]=detect_legend_reference(doc[0],result["frame"])
+        write_result(root/"final.json",result,grid=True)
+    except Exception as error:
+        # Keep the already-published grid and tell the supervisor to log the failure.
+        write_result(root/"legend-error.json",type(error).__name__)
         write_result(root/"final.json",result,grid=True)
     except Exception as error:
         # Keep the already-published grid and tell the supervisor to log the failure.
@@ -1538,10 +1555,13 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
         root=Path(folder)
         script=Path(worker_script or Path(__file__).with_name("worker_entry.py")).resolve(strict=True)
         python=worker_python()
+        script=Path(worker_script or Path(__file__).with_name("worker_entry.py")).resolve(strict=True)
+        python=worker_python()
         opts={"creationflags":getattr(subprocess,"CREATE_NO_WINDOW",0)} if os.name=="nt" else {"start_new_session":True}
         env=worker_environment({**os.environ,"TESSDATA_PREFIX":str(OCR_MODELS),"TMP":folder,"TEMP":folder,"TMPDIR":folder},
                                pdf_backend._pymupdf if pdf_backend.NATIVE else None)
         def launch(raster=False):
+            args=[python,str(script),"--read-worker",str(pdf),folder]
             args=[python,str(script),"--read-worker",str(pdf),folder]
             if raster:
                 args.append("--raster")
@@ -1569,8 +1589,10 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     pass
                 if (not raster and stage==VECTOR_STAGE and time.monotonic()<deadline
                         and not (root/"grid.json").is_file()
+                        and not (root/"grid.json").is_file()
                         and (time.monotonic()-stage_started>=vector_timeout or process.poll() is not None)):
                     _stop_worker(process)
+                    for name in ("stage.txt","stage-next.txt","grid.json","final.json","error.json","legend-error.json"):
                     for name in ("stage.txt","stage-next.txt","grid.json","final.json","error.json","legend-error.json"):
                         (root/name).unlink(missing_ok=True)
                     stage="Перехід до аналізу зображення…"
@@ -1578,6 +1600,11 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     raster=True
                     process=launch(raster=True)
                     continue
+                if (root/"final.json").is_file():
+                    return read_result(root/"final.json",grid=True)
+                if (root/"error.json").is_file():
+                    raise ValueError(read_result(root/"error.json"))
+                if grid_ready is None and (root/"grid.json").is_file():
                 if (root/"final.json").is_file():
                     return read_result(root/"final.json",grid=True)
                 if (root/"error.json").is_file():
@@ -1593,6 +1620,14 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     _log_legend_failure(read_result(legend_error) if legend_error.is_file()
                                         else "timed out or ended without a result")
                     data=read_result(root/"grid.json",grid=True)
+                legend_error=root/"legend-error.json"
+                if grid_ready is not None and (legend_error.is_file() or current-grid_ready>=legend_timeout or process.poll() is not None):
+                    # The worker may have finished since the initial final-file check.
+                    if (root/"final.json").is_file():
+                        return read_result(root/"final.json",grid=True)
+                    _log_legend_failure(read_result(legend_error) if legend_error.is_file()
+                                        else "timed out or ended without a result")
+                    data=read_result(root/"grid.json",grid=True)
                     data["legend_crs"]=(None,"потрібно підтвердити","")
                     data["warning"]=(data.get("warning","")+" CRS не підтверджено. Виберіть його вручну.").strip()
                     return data
@@ -1600,6 +1635,7 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     raise TimeoutError(f"Час зчитування вичерпано. Етап: {stage} PDF не змінено.")
                 if process.poll() is not None:
                     # A result can be published between the file check and process exit.
+                    if any((root/name).is_file() for name in ("grid.json","final.json","error.json")):
                     if any((root/name).is_file() for name in ("grid.json","final.json","error.json")):
                         continue
                     raise RuntimeError(f"Зчитування перервано. Етап: {stage}")
