@@ -1,8 +1,9 @@
-import os,sys,shutil,subprocess
+import os,sys,subprocess
 from pathlib import Path
 from qgis.PyQt.QtGui import QAction,QIcon
 from qgis.PyQt.QtWidgets import QMessageBox
 from .language import load_language,system_text,tr
+from .local_runtime import absolute_executable,find_on_absolute_path
 
 class GeoPDFPlugin:
     def __init__(self,iface): self.iface=iface; self.window=None; self._opening=False; self.setup_action=None
@@ -73,12 +74,16 @@ class GeoPDFPlugin:
             if not pdf_backend.NATIVE and gdal.GetDriverByName('PDF') is None:
                 raise RuntimeError('The GDAL PDF driver is not available in this QGIS installation.')
             from .main import MainWindow
-            candidates=[sys.executable,str(Path(sys.prefix)/'python.exe'),shutil.which('python3'),shutil.which('python')]
-            for path in dict.fromkeys(p for p in candidates if p and Path(p).is_file() and Path(p).name.lower().startswith('python')):
+            candidates=[sys.executable,str(Path(sys.prefix)/'python.exe'),find_on_absolute_path('python3'),find_on_absolute_path('python')]
+            for path in dict.fromkeys(p for p in candidates if p and Path(p).name.lower().startswith('python')):
                 try:
-                    result=subprocess.run([path,'-c','import numpy; from osgeo import gdal'],capture_output=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    path=absolute_executable(path)
+                    # The verified local interpreter evaluates only this fixed import probe.
+                    result=subprocess.run([path,'-c','import numpy; from osgeo import gdal'],  # nosec B603
+                                          capture_output=True,timeout=10,
+                                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                     if result.returncode==0: break
-                except (OSError,subprocess.TimeoutExpired): continue
+                except (OSError,RuntimeError,subprocess.TimeoutExpired): continue
             else: raise RuntimeError('Could not locate the QGIS Python interpreter for background processing.')
             os.environ['GEOPDF_WORKER_PYTHON']=path
             self.window=MainWindow(self.iface)

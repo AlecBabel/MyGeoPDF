@@ -15,3 +15,12 @@ Automatic grid reading expects geographic coordinates in degrees. RMSE reports f
 ## Licence
 
 MyGeoPDF is licensed under the GNU General Public License, version 3 (GPL-3.0-only). See [LICENSE](LICENSE). Third-party components retain their respective licences.
+
+## Security scan notes
+
+The QGIS package includes a reviewed detect-secrets baseline for five public
+SHA-256 checksums: four OCR model downloads and the pinned QPIP archive. These
+values are file integrity data, not credentials. Inline Bandit B603 annotations
+apply only to five intentional subprocess calls; each call documents its
+executable and inputs. Other Bandit and detect-secrets findings are not
+allowlisted.

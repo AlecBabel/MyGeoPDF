@@ -4,7 +4,7 @@ import csv
 import io
 import math
 import os
-import pickle
+import logging
 import signal
 import sys
 import time
@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .grid_worker_result import read_result, write_result
 from .georef_export import (bounded_scale, render_page, rgb_from_pixmap, export_full_tiff,
                            LAMBERT_31, LAMBERT_LABEL, spatial_reference, projection_functions, crs_label)
 
@@ -234,7 +235,7 @@ def edge_jobs(page, frame, requested, outside=False):
 
 
 from .crs_autodetect import legend_reference,printed_crs_codes
-from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages
+from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages,worker_python,windows_taskkill
 
 
 def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=False,flip=False,rotate_sides=False):
@@ -1469,10 +1470,14 @@ class GridReadingCancelled(InterruptedError):
     pass
 
 
-def _atomic_result(path,value):
-    tmp=path.with_suffix(".tmp")
-    tmp.write_bytes(pickle.dumps(value))
-    tmp.replace(path)
+def _log_legend_failure(reason):
+    message=f"Optional CRS detection failed ({reason}). Grid coordinates were retained."
+    try:
+        from qgis.core import QgsMessageLog, Qgis
+    except ImportError:
+        logging.getLogger(__name__).warning("%s",message)
+    else:
+        QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
 
 
 def _grid_worker(pdf,folder,raster_only=False):
@@ -1486,19 +1491,19 @@ def _grid_worker(pdf,folder,raster_only=False):
             pass
     try:
         result=detect_grid(pdf,read_legend=False,progress=report,raster_only=raster_only)
-        _atomic_result(root/"grid.bin",result)
+        write_result(root/"grid.json",result,grid=True)
     except Exception as error:
-        _atomic_result(root/"error.bin",str(error))
+        write_result(root/"error.json",str(error))
         return
     report("Визначення CRS за написами карти…")
     try:
         from . import pdf_backend as fitz
         with fitz.open(pdf) as doc:
             result["legend_crs"]=detect_legend_reference(doc[0],result["frame"])
-        _atomic_result(root/"final.bin",result)
-    except Exception:
-        # Coordinates remain usable if the optional legend cannot be read.
-        pass
+        write_result(root/"final.json",result,grid=True)
+    except Exception as error:
+        # Keep the already-published grid and tell the supervisor to log the failure.
+        write_result(root/"legend-error.json",type(error).__name__)
 
 
 def _stop_worker(process):
@@ -1506,7 +1511,8 @@ def _stop_worker(process):
         return
     if os.name=="nt":
         try:
-            subprocess.run(["taskkill","/PID",str(process.pid),"/T","/F"],
+            # Use the OS system directory, a fixed command, and this worker's PID.
+            subprocess.run([windows_taskkill(),"/PID",str(process.pid),"/T","/F"],  # nosec B603
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=2)
         except (OSError,subprocess.TimeoutExpired):
@@ -1530,15 +1536,17 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
     from . import pdf_backend
     with tempfile.TemporaryDirectory(prefix="geopdf-") as folder:
         root=Path(folder)
-        script=worker_script or Path(__file__).with_name("worker_entry.py")
+        script=Path(worker_script or Path(__file__).with_name("worker_entry.py")).resolve(strict=True)
+        python=worker_python()
         opts={"creationflags":getattr(subprocess,"CREATE_NO_WINDOW",0)} if os.name=="nt" else {"start_new_session":True}
         env=worker_environment({**os.environ,"TESSDATA_PREFIX":str(OCR_MODELS),"TMP":folder,"TEMP":folder,"TMPDIR":folder},
                                pdf_backend._pymupdf if pdf_backend.NATIVE else None)
         def launch(raster=False):
-            args=[os.environ.get("GEOPDF_WORKER_PYTHON",sys.executable),str(script),"--read-worker",str(pdf),folder]
+            args=[python,str(script),"--read-worker",str(pdf),folder]
             if raster:
                 args.append("--raster")
-            return subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+            # The verified Python path runs the plugin worker; the PDF is only a data argument.
+            return subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,  # nosec B603
                                     stderr=subprocess.DEVNULL,env=env,**opts)
         process=launch()
         now=time.monotonic()
@@ -1560,25 +1568,31 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                 except OSError:
                     pass
                 if (not raster and stage==VECTOR_STAGE and time.monotonic()<deadline
-                        and not (root/"grid.bin").is_file()
+                        and not (root/"grid.json").is_file()
                         and (time.monotonic()-stage_started>=vector_timeout or process.poll() is not None)):
                     _stop_worker(process)
-                    for name in ("stage.txt","stage-next.txt","grid.bin","final.bin","error.bin"):
+                    for name in ("stage.txt","stage-next.txt","grid.json","final.json","error.json","legend-error.json"):
                         (root/name).unlink(missing_ok=True)
                     stage="Перехід до аналізу зображення…"
                     progress(stage)
                     raster=True
                     process=launch(raster=True)
                     continue
-                if (root/"final.bin").is_file():
-                    return pickle.loads((root/"final.bin").read_bytes())
-                if (root/"error.bin").is_file():
-                    raise ValueError(pickle.loads((root/"error.bin").read_bytes()))
-                if grid_ready is None and (root/"grid.bin").is_file():
+                if (root/"final.json").is_file():
+                    return read_result(root/"final.json",grid=True)
+                if (root/"error.json").is_file():
+                    raise ValueError(read_result(root/"error.json"))
+                if grid_ready is None and (root/"grid.json").is_file():
                     grid_ready=time.monotonic()
                 current=time.monotonic()
-                if grid_ready is not None and (current-grid_ready>=legend_timeout or process.poll() is not None):
-                    data=pickle.loads((root/"grid.bin").read_bytes())
+                legend_error=root/"legend-error.json"
+                if grid_ready is not None and (legend_error.is_file() or current-grid_ready>=legend_timeout or process.poll() is not None):
+                    # The worker may have finished since the initial final-file check.
+                    if (root/"final.json").is_file():
+                        return read_result(root/"final.json",grid=True)
+                    _log_legend_failure(read_result(legend_error) if legend_error.is_file()
+                                        else "timed out or ended without a result")
+                    data=read_result(root/"grid.json",grid=True)
                     data["legend_crs"]=(None,"потрібно підтвердити","")
                     data["warning"]=(data.get("warning","")+" CRS не підтверджено. Виберіть його вручну.").strip()
                     return data
@@ -1586,7 +1600,7 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     raise TimeoutError(f"Час зчитування вичерпано. Етап: {stage} PDF не змінено.")
                 if process.poll() is not None:
                     # A result can be published between the file check and process exit.
-                    if any((root/name).is_file() for name in ("grid.bin","final.bin","error.bin")):
+                    if any((root/name).is_file() for name in ("grid.json","final.json","error.json")):
                         continue
                     raise RuntimeError(f"Зчитування перервано. Етап: {stage}")
                 cancel.wait(.06)

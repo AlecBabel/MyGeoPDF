@@ -879,8 +879,8 @@ class GridReview(Captions,QDialog):
 
     def legend_covers_map(self,regions):
         left,top,right,bottom=self.crop_box or (0,0,self.detected["width"],self.detected["height"])
-        masked=rectangle_union_area((max(left,l),max(top,t),min(right,r),min(bottom,b))
-                                    for l,t,r,b in regions)
+        masked=rectangle_union_area((max(left,x0),max(top,y0),min(right,x1),min(bottom,y1))
+                                    for x0,y0,x1,y1 in regions)
         return masked>=.8*(right-left)*(bottom-top)
 
     def legend_selection_blocks_export(self):
