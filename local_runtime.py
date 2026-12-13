@@ -3,7 +3,6 @@ from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 import os
-import shutil
 import subprocess
 import sys
 
@@ -37,19 +36,59 @@ def import_pymupdf():
         sys.path.remove(str(path))
 
 
+def absolute_executable(value):
+    """Return a verified absolute executable path, with no implicit search."""
+    if not value or not Path(value).is_absolute():
+        raise OSError("An absolute executable path is required.")
+    path=Path(value).resolve(strict=True)
+    if not path.is_file() or (os.name!="nt" and not os.access(path,os.X_OK)):
+        raise OSError("Executable is not available.")
+    if os.name=="nt" and path.suffix.lower()!=".exe":
+        raise OSError("Expected a Windows executable.")
+    return str(Path(value))
+
+
+def find_on_absolute_path(name):
+    """Search only explicit absolute PATH entries, never the working directory."""
+    if os.name=="nt":
+        name+=".exe"
+    for directory in os.environ.get("PATH","").split(os.pathsep):
+        candidate=Path(directory.strip('"'))/name
+        try:
+            return absolute_executable(candidate)
+        except (OSError,RuntimeError):
+            continue
+    return None
+
+
+def worker_python():
+    return absolute_executable(os.environ.get("GEOPDF_WORKER_PYTHON") or sys.executable)
+
+
+def windows_taskkill():
+    import ctypes
+    system_dir=ctypes.create_unicode_buffer(32768)
+    count=ctypes.windll.kernel32.GetSystemDirectoryW(system_dir,len(system_dir))
+    if not 0<count<len(system_dir):
+        raise OSError("Could not locate the Windows system directory.")
+    return absolute_executable(Path(system_dir.value)/"taskkill.exe")
+
+
 def tesseract_executable():
     bundled=ROOT/"Tesseract-OCR"/"tesseract.exe"
     if os.name=="nt" and bundled.is_file():
-        return str(bundled)
-    installed=shutil.which("tesseract")
+        return absolute_executable(bundled)
+    installed=find_on_absolute_path("tesseract")
     if installed or os.name!="nt":
         return installed
     # An externally installed engine is often not added to PATH on Windows.
     for key in ("ProgramW6432","ProgramFiles","ProgramFiles(x86)"):
         if directory:=os.environ.get(key):
             candidate=Path(directory)/"Tesseract-OCR"/"tesseract.exe"
-            if candidate.is_file():
-                return str(candidate)
+            try:
+                return absolute_executable(candidate)
+            except (OSError,RuntimeError):
+                continue
     return None
 
 
@@ -58,11 +97,10 @@ def ocr_runtime():
     """Use the offline Windows engine or an independently installed OCR backend."""
     bundled=ROOT/"Tesseract-OCR"/"tesseract.exe"
     if os.name=="nt" and bundled.is_file():
-        return str(bundled)
+        return absolute_executable(bundled)
     if find_spec("tesserocr") is not None:
-        python=os.environ.get("GEOPDF_WORKER_PYTHON",sys.executable)
-        adapter=(python,str(ROOT/"ocr_adapter.py"))
         try:
+            adapter=(worker_python(),str(ROOT/"ocr_adapter.py"))
             if "eng" in available_ocr_languages(adapter):
                 return adapter
         except (OSError,subprocess.TimeoutExpired):
@@ -102,6 +140,7 @@ def ocr_command(exe,lang,*,psm=11,tsv=False,image=None):
 def available_ocr_languages(exe):
     command=[*exe,"--tessdata-dir",str(OCR_MODELS),"--list-langs"] if isinstance(exe,tuple) else [
         exe,"--tessdata-dir",".","--list-langs"]
+    command[0]=absolute_executable(command[0])
     proc=subprocess.run(command,cwd=OCR_MODELS,capture_output=True,timeout=4,
                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     if proc.returncode:

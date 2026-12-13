@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import time
 
+from .local_runtime import absolute_executable
+
 
 def available_cpus():
     """Use every CPU available to the current process."""
@@ -107,7 +109,8 @@ def run_ocr_windows(jobs, render, command, deadline, issues, *, image_stdin=Fals
             if left <= 0:
                 return None, "час на частину фрагментів вичерпано"
             png=Path(filename).read_bytes() if image_stdin else None
-            return subprocess.run(argv,input=png,cwd=cwd,capture_output=True,timeout=min(9,left),env=env,
+            command=[absolute_executable(argv[0]),*argv[1:]]
+            return subprocess.run(command,input=png,cwd=cwd,capture_output=True,timeout=min(9,left),env=env,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)), None
         except subprocess.TimeoutExpired:
             return None, "пропущено повільний фрагмент"
