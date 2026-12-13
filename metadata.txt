@@ -1,0 +1,12 @@
+[general]
+name=MyGeoPDF
+qgisMinimumVersion=4.0.3
+qgisMaximumVersion=4.99
+description=Automatically georeference PDF maps using their coordinate grids and export as GeoTIFF.
+version=0.1.12
+author=Oleksandr Babelnyk
+email=o.babelnyk@ukr.net
+category=Raster
+icon=icons/mygeopdf.svg
+experimental=True
+about=MyGeoPDF reads latitude and longitude labels from vector and scanned PDF maps and detects the coordinate reference system (CRS) from map annotations when there is enough information. Review and correct coordinates, assess georeferencing residuals, crop to the map frame, and hide selected legend elements. Save the result as a GeoTIFF or add it directly to the QGIS project.
