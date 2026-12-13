@@ -8,8 +8,8 @@ from qgis.PyQt import QtWidgets as qt
 
 _KEY="MyGeoPDF/uiLanguage"
 _language="en"
-LANGUAGES=(("uk","UA","Українська"),("en","EN","English"),("fr","FR","Français"),
-           ("de","DE","Deutsch"),("it","IT","Italiano"),("pl","PL","Polski"))
+LANGUAGES=(("en","EN","English"),("fr","FR","Français"),("de","DE","Deutsch"),
+           ("it","IT","Italiano"),("pl","PL","Polski"),("uk","UA","Українська"))
 _SUPPORTED={code for code,_,_ in LANGUAGES}
 _FILES={"en":"english.txt","fr":"french.txt","de":"german.txt","it":"italian.txt","pl":"polish.txt"}
 
@@ -51,21 +51,26 @@ def change_language(value):
     QSettings().setValue(_KEY,_language)
 
 
-def tr(text):
-    if _language=="uk" or not _CYR.search(text):
+def tr(text,code=None):
+    code=code or _language
+    if code=="uk" or not _CYR.search(text):
         return text
     # Paths are data, not copy; protect absolute paths and paths in status/errors.
     if re.match(r"^(?:[A-Za-z]:[\\/]|/|\\\\)",text):
         return text
-    messages=catalog(_language)
+    messages=catalog(code)
     if text in messages:
         return messages[text]
     # Phrase matching covers composed diagnostics without changing their numeric values.
     prefix=re.match(r"^([^:\n]+:[ \t]*)(?=(?:[A-Za-z]:[\\/]|/|\\\\))",text)
     if prefix:
-        return tr(prefix[1].strip())+" "+text[prefix.end():]
+        return tr(prefix[1].strip(),code)+" "+text[prefix.end():]
     result=_FRAGMENTS.sub(lambda m:messages.get(m[0],_EN[m[0]]),text)
-    return re.sub(r"(?<=\d),(?=\d+ m\b)",".",result) if _language=="en" else result
+    return re.sub(r"(?<=\d),(?=\d+ m\b)",".",result) if code=="en" else result
+
+
+def system_text(text):
+    return tr(text,"en")
 
 
 _ROLE=int(Qt.ItemDataRole.UserRole)+29
@@ -115,11 +120,11 @@ class QStatusBar(qt.QStatusBar):
     source_message=""
     def showMessage(self,message,timeout=0):
         self.source_message=message
-        super().showMessage(tr(message),timeout)
+        super().showMessage(system_text(message),timeout)
 
     def retranslate(self):
         if self.currentMessage():
-            super().showMessage(tr(self.source_message))
+            super().showMessage(system_text(self.source_message))
 
 
 class QComboBox(Captions,qt.QComboBox):

@@ -7,9 +7,28 @@ import unicodedata
 from .georef_export import LAMBERT_31, spatial_reference
 
 
+_LEGEND_TERMS = (
+    (r"SYST[ÈE]ME\s+DE\s+COORDONN[ÉE]ES|KOORDINATEN(?:BEZUGS)?SYSTEM|"
+     r"SISTEMA\s+DI\s+(?:RIFERIMENTO\s+(?:DELLE|DI)\s+)?COORDINATE|UK[ŁL]AD\s+WSP[ÓO][ŁL]RZ[ĘE]DNYCH",
+     "COORDINATE SYSTEM"),
+    (r"PROJECTION\s+CARTOGRAPHIQUE|KARTENPROJEKTION|PROIEZIONE\s+CARTOGRAFICA|"
+     r"PROIEZIONE|ODWZOROWANIE\s+KARTOGRAFICZNE|ODWZOROWANIE", "MAP PROJECTION"),
+    (r"M[ÉE]RIDIEN\s+(?:CENTRAL|AXIAL)|MITTELMERIDIAN|ZENTRALMERIDIAN|"
+     r"MERIDIANO\s+CENTRALE|PO[ŁL]UDNIK\s+(?:CENTRALNY|OSIOWY)", "CENTRAL MERIDIAN"),
+    (r"PARALL[ÈE]LES?\s+(?:STANDARDS?|DE\s+R[ÉE]F[ÉE]RENCE)|STANDARDPARALLELEN|"
+     r"PARALLELI\s+STANDARD|R[ÓO]WNOLE[ŻZ]NIKI\s+(?:STANDARDOWE|SIECZNE)", "STANDARD PARALLELS"),
+    (r"FUSO|STREFA", "ZONE"),
+)
+_TRANSLATED = [(re.compile(r"(?<!\w)(?:"+pattern+r")(?!\w)"), value)
+               for pattern,value in _LEGEND_TERMS]
+
+
 def _norm(text):
-    return re.sub(r"\s+"," ",unicodedata.normalize("NFKC",text.replace("º","°")).upper()
-                  .translate(str.maketrans("‐‑‒–—−º′″’", "------°'\"'"))).strip()
+    value=re.sub(r"\s+"," ",unicodedata.normalize("NFKC",text.replace("º","°")).upper()
+                 .translate(str.maketrans("‐‑‒–—−º′″’", "------°'\"'"))).strip()
+    for term,replacement in _TRANSLATED:
+        value=term.sub(replacement,value)
+    return value
 
 
 @lru_cache(maxsize=1)
@@ -145,7 +164,7 @@ def _lambert(local,datum):
 
 _UTM=r"(?:UTM|УТМ|UNIVERSAL\s+TRANSVERSE\s+MERCATOR)"
 _UTM_ZONE=r"(?:ZONE|ЗОНА|ЗОНУ)"
-_UTM_HEMISPHERE=r"(NORTH(?:ERN)?|SOUTH(?:ERN)?|ПІВНІЧН\w*|ПІВДЕНН\w*|[NS])"
+_UTM_HEMISPHERE=r"(NORTH(?:ERN)?|SOUTH(?:ERN)?|NORD|S[ÜU]D|P[ÓO][ŁL]NOC(?:NA)?|PO[ŁL]UDNIE|PO[ŁL]UDNIOWA|ПІВНІЧН\w*|ПІВДЕНН\w*|[NS])"
 _LAMBERT=r"\b(?:LAMB[EЕ]RT|ЛАМБ[ЕE]РТ\w*|LAM[B6][EЕ][PRР][TТ]|LCC)\b"
 _WEB=r"\bWEB[\s-]+MERCATOR\b|ВЕБ[\s-]*МЕРКАТОР"
 _GK=r"\b(?:GAUSS[ -]+KR[ÜU]GER|ГАУССА[ -]+КРЮГЕРА)\b"
@@ -157,10 +176,10 @@ def _utm(legend,datum):
     zones=set()
     for zone,hemi in re.findall(
             rf"\b{_UTM}[\s:;,.=/()-]*(?:{_UTM_ZONE}[\s:=-]*)?(\d{{1,2}})[\s,(-]*{_UTM_HEMISPHERE}(?!\w)",legend):
-        zones.add((int(zone),hemi.startswith(("N","ПІВНІЧ"))))
+        zones.add((int(zone),hemi.startswith(("N","ПІВНІЧ","PÓŁNOC","POLNOC"))))
     for zone,hemi in re.findall(
             rf"\b{_UTM_ZONE}[\s:=-]*(\d{{1,2}})[\s,-]*{_UTM_HEMISPHERE}\s*[,;/-]?\s*{_UTM}\b",legend):
-        zones.add((int(zone),hemi.startswith(("N","ПІВНІЧ"))))
+        zones.add((int(zone),hemi.startswith(("N","ПІВНІЧ","PÓŁNOC","POLNOC"))))
     if len(zones)!=1:
         return None
     zone,north=next(iter(zones))

@@ -1,3 +1,4 @@
+from .language import system_text
 import sys
 from threading import Event
 from pathlib import Path
@@ -663,7 +664,7 @@ class MainWindow(Captions,QMainWindow):
             self.statusBar().showMessage(self.pdf_path)
             return True
         except Exception as error:
-            QMessageBox.critical(self,tr("Не вдалося відкрити PDF"),tr(str(error)))
+            QMessageBox.critical(self,system_text("Не вдалося відкрити PDF"),system_text(str(error)))
             return False
 
     def export_auto_grid(self):
@@ -703,7 +704,7 @@ class MainWindow(Captions,QMainWindow):
         except GridReadingCancelled:
             self.statusBar().showMessage("Зчитування скасовано. PDF не змінено.")
         except Exception as error:
-            QMessageBox.critical(self,tr("Не вдалося зчитати координати"),tr(str(error)))
+            QMessageBox.critical(self,system_text("Не вдалося зчитати координати"),system_text(str(error)))
 
     def remember_review(self,review):
         detected=review.detected
@@ -772,7 +773,7 @@ class MainWindow(Captions,QMainWindow):
             if Path(output).suffix.lower() not in (".tif",".tiff"):
                 output=str(Path(output).with_suffix(".tif"))
                 if Path(output).exists() and QMessageBox.question(
-                        self,tr("Замінити GeoTIFF?"),tr("Файл уже існує:")+f"\n{output}",
+                        self,system_text("Замінити GeoTIFF?"),system_text("Файл уже існує:")+f"\n{output}",
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
                     return
@@ -783,7 +784,7 @@ class MainWindow(Captions,QMainWindow):
             self.statusBar().showMessage("Зчитування скасовано. PDF не змінено.")
             return
         except Exception as error:
-            QMessageBox.critical(self,tr("Не вдалося зберегти GeoTIFF"),tr(str(error)))
+            QMessageBox.critical(self,system_text("Не вдалося зберегти GeoTIFF"),system_text(str(error)))
             return
         try:
             remember_crs(epsg)

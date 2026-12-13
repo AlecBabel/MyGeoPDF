@@ -3,13 +3,29 @@ name=MyGeoPDF
 qgisMinimumVersion=4.0.3
 qgisMaximumVersion=4.99
 description=Automatically georeference PDF maps using their coordinate grids and export as GeoTIFF.
-version=0.1.13
+version=0.1.18
 author=AlecBabel
 email=b.oleksandr@tutanota.com
 category=Raster
 icon=icons/mygeopdf.svg
 experimental=True
-about=MyGeoPDF reads latitude and longitude labels from vector and scanned PDF maps and detects the coordinate reference system (CRS) from map annotations when there is enough information. Review and correct coordinates, assess georeferencing residuals, crop to the map frame, and hide selected legend elements. Save the result as a GeoTIFF or add it directly to the QGIS project. This plugin was developed with the assistance of AI tools.
+about=Overview
+    MyGeoPDF georeferences vector and scanned PDF maps from labelled latitude and longitude grids.
+    
+    Features
+    • Read PDF text or use local OCR in English, Ukrainian, French, German, Italian, and Polish.
+    • Detect the coordinate reference system (CRS) from readable map annotations, and review or correct the result.
+    • Edit control points, crop to the map frame, and mask selected legend areas without editing the PDF.
+    • Export GeoTIFF and add the saved raster directly to the QGIS project.
+    
+    Requirements
+    QGIS 4.0.3 or later in the 4.x series. On launch, MyGeoPDF checks PyMuPDF and tesserocr. If either is missing or outdated, it offers setup through QPIP. Installation requires internet access and confirmation; recognition itself runs locally.
+    
+    Limits
+    Automatic grid reading requires geographic coordinates in degrees; metre-only grids are not supported. If the CRS is ambiguous, select it manually. Reported RMSE measures grid fit, not absolute positional accuracy.
+    
+    Development
+    MyGeoPDF was developed with the assistance of AI tools.
 repository=https://github.com/AlecBabel/MyGeoPDF
 homepage=https://github.com/AlecBabel/MyGeoPDF#readme
 tracker=https://github.com/AlecBabel/MyGeoPDF/issues
