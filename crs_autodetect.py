@@ -48,6 +48,17 @@ def _by_name():
 _PREFIX=r"(?:MAP[ -]+PROJECTION|PROJECTION|CRS|COORDINATE\s+(?:REFERENCE\s+)?SYSTEM|SYSTEME?\s+DE\s+COORDONNEES|КАРТОГРАФІЧНА\s+ПРО[ЄЕ]КЦІЯ|ПРОЄКЦІЯ|ПРОЕКЦІЯ|СИСТЕМА\s+КООРДИНАТ)"
 
 
+# Unambiguous published short names only; no generic datum or projection
+# name is allowed to select a zone.
+_PROJECTED_ALIASES={
+    "LAMBERT-93":2154,"LAMBERT 93":2154,
+    "PUWG 1992":2180,"PUWG 92":2180,"PL-1992":2180,"UKŁAD 1992":2180,
+    "CH1903+ / LV95":2056,"LV95":2056,"CH1903 / LV03":21781,"LV03":21781,
+    "BRITISH NATIONAL GRID":27700,"OSGB NATIONAL GRID":27700,
+    "NZTM2000":2193,"NZTM 2000":2193,"SWEREF 99 TM":3006,
+}
+
+
 def _named(lines):
     registry=_by_name()
     out=set()
@@ -57,7 +68,9 @@ def _named(lines):
             continue
         # A full published name is strong evidence; words like "Mercator"
         # and "Gauss–Krüger" alone do not select a zone or datum.
-        if row in registry:
+        if row in _PROJECTED_ALIASES:
+            out.add(_PROJECTED_ALIASES[row])
+        elif row in registry:
             out.update(registry[row])
     return out
 

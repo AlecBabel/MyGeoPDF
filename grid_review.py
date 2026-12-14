@@ -5,7 +5,7 @@ import re
 
 from qgis.PyQt.QtCore import QItemSelectionModel, QPointF, QRectF, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QKeySequence, QPainterPath, QPen, QPolygonF, QShortcut
-from qgis.PyQt.QtWidgets import (QApplication,QDialog,QDialogButtonBox,QGraphicsEllipseItem,QGraphicsItem,
+from qgis.PyQt.QtWidgets import (QApplication,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QGraphicsEllipseItem,QGraphicsItem,
                              QGraphicsItemGroup,QGraphicsLineItem,QGraphicsPolygonItem,QGraphicsRectItem,
                              QGraphicsScene,QGraphicsSimpleTextItem,QHBoxLayout,QHeaderView,QMessageBox,QSplitter,
                              QTableWidgetItem,QVBoxLayout)
@@ -18,8 +18,15 @@ from .language import (Captions,QCheckBox,QComboBox,QGraphicsView,QGroupBox,QLab
                        QTableWidget,QToolButton,QWidget,tr)
 
 
-def edit_value(text, axis):
+def edit_value(text, axis,*,metric=False):
     text=text.strip().replace("−","-")
+    if metric:
+        raw=re.sub(r"\s+(?=\d)|\s*[mм]$","",text,flags=re.I)
+        if re.fullmatch(r"[+-]?\d{1,10}(?:[.,]\d+)?",raw):
+            value=float(raw.replace(",","."))
+            if math.isfinite(value) and abs(value)<=1e9:
+                return value
+        raise ValueError("Введіть координату в метрах.")
     if re.fullmatch(r"[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)",text):
         value=float(text.replace(",","."))
     else:
@@ -32,6 +39,50 @@ def edit_value(text, axis):
     return value
 
 
+def prompt_control_coordinates(parent,crs,values=None):
+    ref=auto_grid.spatial_reference(crs)
+    projected=bool(ref.IsProjected())
+    dialog=QDialog(parent)
+    dialog.setWindowTitle(tr("Координати контрольної точки"))
+    layout=QFormLayout(dialog)
+    layout.addRow(tr("CRS точки:"),QLabel(auto_grid.crs_label(crs)))
+    x=QLineEdit(dialog)
+    y=QLineEdit(dialog)
+    if values is not None:
+        x.setText(f"{values[0]:.12g}")
+        y.setText(f"{values[1]:.12g}")
+    for field in (x,y):
+        field.setMaxLength(48)
+    if projected:
+        layout.addRow(tr("Східна координата (E)")+" ["+ref.GetLinearUnits()+"]",x)
+        layout.addRow(tr("Північна координата (N)")+" ["+ref.GetLinearUnits()+"]",y)
+    else:
+        layout.addRow(tr("Довгота, °"),x)
+        layout.addRow(tr("Широта, °"),y)
+    error=QLabel(dialog)
+    error.setWordWrap(True)
+    error.hide()
+    layout.addRow(error)
+    buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+    layout.addRow(buttons)
+    result=[]
+
+    def accept():
+        try:
+            result.extend((edit_value(x.text(),"x",metric=projected),
+                           edit_value(y.text(),"y",metric=projected)))
+        except ValueError:
+            error.setText("Введіть чинні координати у вказаній CRS.")
+            error.show()
+            return
+        dialog.accept()
+
+    buttons.accepted.connect(accept)
+    buttons.rejected.connect(dialog.reject)
+    x.setFocus()
+    return tuple(result) if dialog.exec()==QDialog.DialogCode.Accepted else None
+
+
 class GridPreview(QGraphicsView):
     anchorClicked=pyqtSignal(int)
     anchorMoved=pyqtSignal(int,float,float)
@@ -39,6 +90,9 @@ class GridPreview(QGraphicsView):
     interiorMoved=pyqtSignal(int,float,float)
     legendSelected=pyqtSignal(object)
     legendSelectionInvalid=pyqtSignal()
+    controlClicked=pyqtSignal(int)
+    controlMoved=pyqtSignal(int,float,float)
+    controlPlaced=pyqtSignal(float,float)
 
     def __init__(self,pixmap,render_scale,parent=None):
         super().__init__(parent)
@@ -62,6 +116,9 @@ class GridPreview(QGraphicsView):
         self.interior_items=[]
         self.displacements=[]
         self.intersection_origins=[]
+        self.controls=[]
+        self.control_items=[]
+        self.control_mode=False
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.render_scale=float(render_scale)
@@ -261,6 +318,33 @@ class GridPreview(QGraphicsView):
             if marker.get("adjusted"):
                 self.update_displacement(number-1,point)
 
+    def set_controls(self,points):
+        for item in self.control_items:
+            self.map_scene.removeItem(item)
+        self.control_items=[]
+        self.controls=[]
+        for index,(x,y,*_) in enumerate(points,start=1):
+            point=self.page_to_scene(x,y)
+            item=QGraphicsRectItem(-5,-5,10,10)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setBrush(QBrush(QColor("#bb8cff")))
+            item.setPen(QPen(QColor("#302344"),1.4))
+            item.setPos(point)
+            item.setZValue(6)
+            self.map_scene.addItem(item)
+            self.number_badge(item,f"P{index}","#dec5ff",point)
+            self.control_items.append(item)
+            self.controls.append(point)
+
+    def set_control_mode(self,enabled):
+        self.control_mode=enabled
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.OpenHandCursor)
+
+    def marker_list(self,kind):
+        return (self.anchors,self.intersections,self.controls)[kind]
+
+
     def update_displacement(self,index,point,interior=True):
         origin=(self.intersection_origins if interior else self.anchor_origins)[index]
         line=(self.displacements if interior else self.anchor_displacements)[index]
@@ -271,9 +355,10 @@ class GridPreview(QGraphicsView):
         bounds=self.map_bounds
         position=QPointF(min(bounds.right(),max(bounds.left(),point.x())),
                          min(bounds.bottom(),max(bounds.top(),point.y())))
-        (self.intersections if interior else self.anchors)[index]=position
-        (self.interior_items if interior else self.anchor_items)[index].setPos(position)
-        self.update_displacement(index,position,interior)
+        self.marker_list(interior)[index]=position
+        (self.anchor_items,self.interior_items,self.control_items)[interior][index].setPos(position)
+        if interior!=2:
+            self.update_displacement(index,position,interior)
         return position
 
     def move_intersection(self,index,point):
@@ -283,8 +368,10 @@ class GridPreview(QGraphicsView):
         hits=[((self.mapFromScene(p)-pos).manhattanLength(),0,i) for i,p in enumerate(self.anchors)]
         hits.extend(((self.mapFromScene(p)-pos).manhattanLength(),1,i)
                     for i,p in enumerate(self.intersections))
+        hits.extend(((self.mapFromScene(p)-pos).manhattanLength(),2,i)
+                    for i,p in enumerate(self.controls))
         if hits:
-            distance,interior,index=min(hits)
+            distance,interior,index=min(hits,key=lambda hit:(hit[0],-hit[1]))
             if distance<=16:
                 return interior,index
         return None
@@ -328,6 +415,9 @@ class GridPreview(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self,event):
+        if self.control_mode and event.button()==Qt.MouseButton.LeftButton:
+            event.accept()
+            return
         if self.legend_selecting and event.button()==Qt.MouseButton.LeftButton:
             pos=event.position().toPoint()
             point=self.mapToScene(pos)
@@ -348,7 +438,7 @@ class GridPreview(QGraphicsView):
             self._pressed_marker=hit
             if hit is not None:
                 interior,index=hit
-                self._marker_offset=(self.intersections if interior else self.anchors)[index]-self.mapToScene(self._press)
+                self._marker_offset=self.marker_list(interior)[index]-self.mapToScene(self._press)
             self.viewport().setCursor(Qt.CursorShape.SizeAllCursor if self._pressed_marker is not None
                                       else Qt.CursorShape.ClosedHandCursor)
             self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -380,6 +470,12 @@ class GridPreview(QGraphicsView):
         event.accept()
 
     def mouseReleaseEvent(self,event):
+        if self.control_mode and event.button()==Qt.MouseButton.LeftButton:
+            pos=self.mapToScene(event.position().toPoint())
+            if self.map_bounds.contains(pos):
+                self.controlPlaced.emit(pos.x()/self.render_scale,pos.y()/self.render_scale)
+            event.accept()
+            return
         if self.legend_selecting and event.button()==Qt.MouseButton.LeftButton:
             if self._legend_anchor is not None:
                 pos=event.position().toPoint()
@@ -402,19 +498,16 @@ class GridPreview(QGraphicsView):
         if self._drag and self._pressed_marker is not None:
             interior,index=self._pressed_marker
             point=self.move_marker(interior,index,self.mapToScene(pos)+self._marker_offset)
-            signal=self.interiorMoved if interior else self.anchorMoved
+            signal=(self.anchorMoved,self.interiorMoved,self.controlMoved)[interior]
             signal.emit(index,point.x()/self.render_scale,point.y()/self.render_scale)
         elif not self._drag and event.button()==Qt.MouseButton.LeftButton:
             hit=self.hit_at(pos)
             if hit:
                 interior,index=hit
-                if interior:
-                    self.interiorClicked.emit(index)
-                else:
-                    self.anchorClicked.emit(index)
+                (self.anchorClicked,self.interiorClicked,self.controlClicked)[interior].emit(index)
         self._press=None
         self._pressed_marker=None
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor if self.legend_selecting
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor if self.legend_selecting or self.control_mode
                                   else Qt.CursorShape.OpenHandCursor)
         event.accept()
 
@@ -426,6 +519,7 @@ class GridReview(Captions,QDialog):
         super().__init__(parent)
         self.embedded=embedded
         self.detected=detected
+        self.metric=detected.get("coordinate_mode")=="metres"
         self.pairs=None
         self.rows=[]
         self.interior_points=[]
@@ -459,16 +553,23 @@ class GridReview(Captions,QDialog):
         legend=detected.get("legend_crs")
         candidate,status,source=legend or (None,"","")
         automatic=candidate is not None and status=="визначено"
-        if legend and not automatic:
-            self.epsg.addItem("Оберіть систему або проєкцію",None)
-        for crs,origin in ranked_crs(candidate):
+        if self.metric and automatic:
             try:
+                auto_grid.metric_grid_reference(candidate)
+            except (RuntimeError,ValueError):
+                automatic=False
+        if (legend or self.metric) and not automatic:
+            self.epsg.addItem("Оберіть систему або проєкцію",None)
+        for crs,origin in ranked_crs(candidate,metric=self.metric):
+            try:
+                if self.metric:
+                    auto_grid.metric_grid_reference(crs)
                 label=auto_grid.crs_label(crs)
             except (RuntimeError,ValueError):
                 continue
             self.epsg.addItem(label,crs)
             self.epsg.setItemData(self.epsg.count()-1,origin,Qt.ItemDataRole.ToolTipRole)
-        if not legend:
+        if not legend and not self.metric:
             self.epsg.setCurrentIndex(self.epsg.findData(4326))
         elif automatic:
             index=self.epsg.findData(candidate)
@@ -524,7 +625,7 @@ class GridReview(Captions,QDialog):
         self.table.setAccessibleDescription("F1 — редагування координат. F11 — повноекранний режим.")
         self.table.setAlternatingRowColors(True)
         self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["Лінія сітки","Відступ, пт","Зчитано","Координата, °"])
+        self.table.setHorizontalHeaderLabels(["Лінія сітки","Відступ, пт","Зчитано","Координата, м" if self.metric else "Координата, °"])
         header=self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setMinimumSectionSize(60)
@@ -535,7 +636,10 @@ class GridReview(Captions,QDialog):
                 row=self.table.rowCount()
                 self.table.insertRow(row)
                 self.rows.append((axis,pos))
-                title="Довгота (зліва)" if axis=="x" else "Широта (згори)"
+                if self.metric:
+                    title="Східна координата (E)" if axis=="x" else "Північна координата (N)"
+                else:
+                    title="Довгота (зліва)" if axis=="x" else "Широта (згори)"
                 raw=" / ".join(f"{v:.10g}" for v in values) or "не зчитано"
                 if len(values)>1:
                     raw="суперечність: "+raw
@@ -583,6 +687,8 @@ class GridReview(Captions,QDialog):
         self._legend_regions=[]
         self._legend_selecting=False
         self._coordinates_exportable=False
+        self.control_add=None
+        self.control_only=None
         if map_pixmap is not None and not map_pixmap.isNull():
             split=QSplitter(Qt.Orientation.Horizontal,self)
             self.map_split=split
@@ -609,6 +715,7 @@ class GridReview(Captions,QDialog):
             self.map_focus_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.map_focus_shortcut.activated.connect(self.expand_map_btn.toggle)
             box.addLayout(head)
+            self.setup_control_tools(box,map_panel)
             box.addWidget(self.preview,1)
             self.export_crop_panel=role(QWidget(map_panel),"toolGroup")
             self.export_crop_panel.setObjectName("exportCropOptions")
@@ -672,9 +779,11 @@ class GridReview(Captions,QDialog):
                 legend=QLabel("Т1, Т2…: контрольні перетини. ◆ Знайдений · ◇ Розрахунковий · червона лінія: ручне зміщення.")
                 role(legend,"muted")
                 legend.setWordWrap(True)
-                legend.setToolTip("Перетин ліній довготи й широти.")
+                legend.setToolTip("Перетин ліній координатної сітки.")
                 box.addWidget(legend)
             split.addWidget(self.table)
+            if self.detected.get("manual_only") and not self.rows:
+                self.table.hide()
             split.addWidget(map_panel)
             moved=self.detected.get("manual_anchors",{})
             self.preview.set_anchors([self.anchor_for_row(i,original=True) for i in range(len(self.rows))],
@@ -735,9 +844,136 @@ class GridReview(Captions,QDialog):
         self.epsg.currentIndexChanged.connect(self.validate)
         self.validate()
 
+    def setup_control_tools(self,box,parent):
+        bar=QHBoxLayout()
+        self.control_add=QPushButton("Додати точку",parent)
+        self.control_add.setCheckable(True)
+        self.control_add.toggled.connect(self.toggle_control_mode)
+        self.control_pick=QComboBox(parent)
+        self.control_pick.setAccessibleName("Ручні контрольні точки")
+        self.control_pick.currentIndexChanged.connect(self.focus_control)
+        self.control_edit=QPushButton("Редагувати",parent)
+        self.control_edit.clicked.connect(self.edit_control)
+        self.control_remove=QPushButton("Видалити",parent)
+        self.control_remove.clicked.connect(self.remove_control)
+        self.control_only=QCheckBox("Лише ручні точки",parent)
+        self.control_only.setChecked(bool(self.detected.get("manual_only")))
+        self.control_only.toggled.connect(self.set_manual_only)
+        self.control_hint=QLabel("Клацніть місце контрольної точки на карті.",parent)
+        self.control_hint.setWordWrap(True)
+        self.control_hint.hide()
+        for widget in (self.control_add,self.control_pick,self.control_edit,self.control_remove):
+            bar.addWidget(widget)
+        bar.addStretch()
+        box.addLayout(bar)
+        box.addWidget(self.control_only)
+        box.addWidget(self.control_hint)
+        self.preview.controlPlaced.connect(self.place_control)
+        self.preview.controlClicked.connect(self.select_control)
+        self.preview.controlMoved.connect(self.move_control)
+        self.refresh_controls()
+
+    def refresh_controls(self,index=None):
+        points=self.detected.get("control_points",())
+        active=self.control_pick.currentIndex() if index is None else index
+        self.control_pick.blockSignals(True)
+        self.control_pick.clear()
+        for i,(_,_,x,y,_) in enumerate(points,start=1):
+            self.control_pick.addItem(f"P{i}: {x:.10g}, {y:.10g}")
+        self.control_pick.setCurrentIndex(max(0,min(active,len(points)-1)) if points else -1)
+        self.control_pick.blockSignals(False)
+        for widget in (self.control_pick,self.control_edit,self.control_remove):
+            widget.setVisible(bool(points))
+        self.control_only.setVisible(bool(points) and bool(self.rows))
+        self.preview.set_controls(points)
+
+    def toggle_control_mode(self,enabled):
+        if enabled and self.epsg.currentData() is None:
+            self.control_add.setChecked(False)
+            QMessageBox.information(self,tr("Ручні контрольні точки"),
+                                    tr("Спочатку виберіть CRS контрольних точок."))
+            return
+        if enabled and self._legend_selecting:
+            self.cancel_legend_selection()
+        self.preview.set_control_mode(enabled)
+        self.control_hint.setVisible(enabled)
+        if enabled:
+            self.preview.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def set_manual_only(self,enabled):
+        self.detected["manual_only"]=enabled
+        self.validate()
+
+    def place_control(self,x,y):
+        self.control_add.setChecked(False)
+        crs=self.epsg.currentData()
+        if crs is None:
+            return
+        points=self.detected.setdefault("control_points",[])
+        if any(math.hypot(x-p[0],y-p[1])<.5 for p in points):
+            QMessageBox.information(self,tr("Ручні контрольні точки"),tr("Тут уже є ручна точка."))
+            return
+        values=prompt_control_coordinates(self,crs)
+        if values is None:
+            return
+        points.append((x,y,*values,crs))
+        self.refresh_controls(len(points)-1)
+        self.focus_control(len(points)-1)
+        self.validate()
+
+    def select_control(self,index):
+        self.control_pick.setCurrentIndex(index)
+        self.focus_control(index)
+
+    def focus_control(self,index):
+        points=self.detected.get("control_points",())
+        if 0<=index<len(points):
+            x,y,*_=points[index]
+            self.preview.mark(x,y,zoom=False)
+
+    def move_control(self,index,x,y):
+        points=self.detected.get("control_points",())
+        if not 0<=index<len(points):
+            return
+        if not any(i!=index and math.hypot(x-p[0],y-p[1])<.5 for i,p in enumerate(points)):
+            points[index]=(x,y,*points[index][2:])
+        self.refresh_controls(index)
+        self.focus_control(index)
+        self.validate()
+
+    def edit_control(self):
+        index=self.control_pick.currentIndex()
+        points=self.detected.get("control_points",())
+        if not 0<=index<len(points):
+            return
+        x,y,e,n,crs=points[index]
+        values=prompt_control_coordinates(self,crs,(e,n))
+        if values is not None:
+            points[index]=(x,y,*values,crs)
+            self.refresh_controls(index)
+            self.validate()
+
+    def remove_control(self):
+        index=self.control_pick.currentIndex()
+        points=self.detected.get("control_points",())
+        if 0<=index<len(points):
+            points.pop(index)
+            if not points and self.rows:
+                self.control_only.setChecked(False)
+            self.refresh_controls(index)
+            if points:
+                self.focus_control(self.control_pick.currentIndex())
+            else:
+                self.preview.target.hide()
+                self.preview.focus=None
+            self.validate()
+
+
     def select_crs(self,crs):
         """Add a vetted catalog choice to the recent choices and select it."""
         try:
+            if self.metric:
+                auto_grid.metric_grid_reference(crs)
             label=auto_grid.crs_label(crs)
         except (RuntimeError,ValueError):
             return False
@@ -778,7 +1014,8 @@ class GridReview(Captions,QDialog):
             if self.select_crs(crs):
                 return
         QMessageBox.warning(self,system_text("Непридатна система координат"),
-            system_text("Оберіть двовимірну CRS, сумісну з підписами широти й довготи в градусах."))
+            system_text("Для сітки в метрах оберіть проєктовану CRS з одиницями в метрах." if self.metric else
+                        "Оберіть двовимірну CRS, сумісну з підписами широти й довготи в градусах."))
 
     def set_projection_status(self,text,details="",tone="muted"):
         label=self.projection_status
@@ -831,7 +1068,7 @@ class GridReview(Captions,QDialog):
             self._normal_split_sizes=self.map_split.sizes()
             self.table.hide()
         else:
-            self.table.show()
+            self.table.setVisible(bool(self.rows) or not self.detected.get("manual_only"))
             if self._normal_split_sizes:
                 self.map_split.setSizes(self._normal_split_sizes)
         self.settings_panel.setVisible(not expanded)
@@ -844,12 +1081,18 @@ class GridReview(Captions,QDialog):
             view.centerOn(previous_center)
 
     def escape_fullscreen(self):
-        if self._legend_selecting:
+        if self.control_add and self.control_add.isChecked():
+            self.control_add.setChecked(False)
+        elif self._legend_selecting:
             self.cancel_legend_selection()
         else:
             self.toggle_review_fullscreen()
 
     def keyPressEvent(self,event):
+        if self.control_add and self.control_add.isChecked() and event.key()==Qt.Key.Key_Escape:
+            self.control_add.setChecked(False)
+            event.accept()
+            return
         if self._legend_selecting and event.key()==Qt.Key.Key_Escape:
             self.cancel_legend_selection()
             event.accept()
@@ -897,6 +1140,8 @@ class GridReview(Captions,QDialog):
             self.refresh_legend_preview()
 
     def begin_legend_selection(self):
+        if self.control_add and self.control_add.isChecked():
+            self.control_add.setChecked(False)
         if not self.legend_check.isChecked():
             return
         self._legend_selecting=True
@@ -1084,15 +1329,17 @@ class GridReview(Captions,QDialog):
         self.pairs=None
         self.set_export_enabled(False)
         try:
-            for row,(axis,pos) in enumerate(self.rows):
+            active_rows=() if self.detected.get("manual_only") else self.rows
+            for row,(axis,pos) in enumerate(active_rows):
                 text=self.table.item(row,3).text().strip()
                 if text:
                     try:
-                        pairs[axis][pos]=edit_value(text,axis)
+                        pairs[axis][pos]=edit_value(text,axis,metric=self.metric)
                     except ValueError as error:
                         raise ValueError(f"Рядок {row+1}: {error}") from error
             if self.epsg.currentData() is None:
-                raise ValueError("Підтвердьте CRS за написами карти.")
+                raise ValueError("Спочатку виберіть CRS контрольних точок." if self.detected.get("manual_only")
+                                 else "Підтвердьте CRS за написами карти.")
             measure=getattr(auto_grid,"analyze_review",None)
             if measure:
                 report=measure(self.detected,pairs,self.epsg.currentData())
@@ -1119,12 +1366,21 @@ class GridReview(Captions,QDialog):
         summary=f"Перевірку пройдено · RMSE: {auto_grid.error_description(report['rmse_m'])}"
         if report.get("reference_source")=="frame_ticks":
             summary+=" · Опора: координатні поділки на рамці"
+        if report.get("reference_source")=="manual_controls":
+            summary+=f" · Ручні точки: {report['manual_controls']}"
+        if not report.get("has_holdout",True):
+            summary="Афінна прив’язка за трьома точками · Без незалежної перевірки"
         notes=[f"Модель трансформації: {report['model']}.",
                f"Опорні спостереження: {source.lower()}.",
-               f"Підписи: довготи — {len(pairs['x'])}, широти — {len(pairs['y'])}.",
                f"Середньоквадратична нев’язка (RMSE): {auto_grid.error_description(report['rmse_m'])}.",
                f"Максимальна нев’язка: {auto_grid.error_description(report['max_error_m'])}.",
-               "Нев’язки оцінюють узгодженість із сіткою, а не абсолютну точність."]
+               ("Нев’язки оцінюють узгодженість опорних даних, а не абсолютну точність."
+                if report.get("manual_controls") else
+                "Нев’язки оцінюють узгодженість із сіткою, а не абсолютну точність.")]
+        if report.get("reference_source")!="manual_controls":
+            notes.insert(2,f"Підписи: довготи — {len(pairs['x'])}, широти — {len(pairs['y'])}.")
+        if not report.get("has_holdout",True):
+            notes.append("Три точки визначають афінну модель, але не дають незалежної перевірки.")
         if self.inferred:
             notes.append("Перевірте півкулі, визначені за порядком підписів.")
         notes.append(self.detected.get("warning",""))

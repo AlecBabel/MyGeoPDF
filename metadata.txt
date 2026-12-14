@@ -10,19 +10,19 @@ category=Raster
 icon=icons/mygeopdf.svg
 experimental=True
 about=Overview
-    MyGeoPDF georeferences vector and scanned PDF maps from labelled latitude and longitude grids.
+    MyGeoPDF georeferences vector and scanned PDF maps from labelled geographic or projected metric grids.
     
     Features
     • Read PDF text or use local OCR in English, Ukrainian, French, German, Italian, and Polish.
     • Detect the coordinate reference system (CRS) from readable map annotations, and review or correct the result.
-    • Edit control points, crop to the map frame, and mask selected legend areas without editing the PDF.
+    • Add, move or edit manual control points, crop to the map frame, and mask selected legend areas without editing the PDF.
     • Export GeoTIFF and add the saved raster directly to the QGIS project.
     
     Requirements
     QGIS 4.0.3 or later in the 4.x series. On launch, MyGeoPDF checks PyMuPDF and tesserocr. If either is missing or outdated, it offers setup through QPIP. Installation requires internet access and confirmation; recognition itself runs locally.
     
     Limits
-    Automatic grid reading requires geographic coordinates in degrees; metre-only grids are not supported. If the CRS is ambiguous, select it manually. Reported RMSE measures grid fit, not absolute positional accuracy.
+    Use geographic labels in degrees, projected coordinates in metres, or WGS 84 MGRS in a single UTM zone. Abbreviated ticks require a known MGRS square or enough full coordinate labels. Metric grids require a projected CRS with metre units. Select the CRS manually if the legend is ambiguous. Reported RMSE measures grid fit, not absolute positional accuracy.
     
     Development
     MyGeoPDF was developed with the assistance of AI tools.

@@ -1,10 +1,8 @@
 import os,sys,subprocess
-import os,sys,subprocess
 from pathlib import Path
 from qgis.PyQt.QtGui import QAction,QIcon
 from qgis.PyQt.QtWidgets import QMessageBox
 from .language import load_language,system_text,tr
-from .local_runtime import absolute_executable,find_on_absolute_path
 from .local_runtime import absolute_executable,find_on_absolute_path
 
 class GeoPDFPlugin:
@@ -78,8 +76,6 @@ class GeoPDFPlugin:
             from .main import MainWindow
             candidates=[sys.executable,str(Path(sys.prefix)/'python.exe'),find_on_absolute_path('python3'),find_on_absolute_path('python')]
             for path in dict.fromkeys(p for p in candidates if p and Path(p).name.lower().startswith('python')):
-            candidates=[sys.executable,str(Path(sys.prefix)/'python.exe'),find_on_absolute_path('python3'),find_on_absolute_path('python')]
-            for path in dict.fromkeys(p for p in candidates if p and Path(p).name.lower().startswith('python')):
                 try:
                     path=absolute_executable(path)
                     # The verified local interpreter evaluates only this fixed import probe.
@@ -87,7 +83,6 @@ class GeoPDFPlugin:
                                           capture_output=True,timeout=10,
                                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                     if result.returncode==0: break
-                except (OSError,RuntimeError,subprocess.TimeoutExpired): continue
                 except (OSError,RuntimeError,subprocess.TimeoutExpired): continue
             else: raise RuntimeError('Could not locate the QGIS Python interpreter for background processing.')
             os.environ['GEOPDF_WORKER_PYTHON']=path

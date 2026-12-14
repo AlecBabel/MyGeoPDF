@@ -5,7 +5,6 @@ import io
 import math
 import os
 import logging
-import logging
 import signal
 import sys
 import time
@@ -16,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from .grid_worker_result import read_result, write_result
-from .grid_worker_result import read_result, write_result
+from .grid_refs import (complete_suffix,map_mgrs_context,mgrs_point,mgrs_square,mgrs_tick,short_tick)
 from .georef_export import (bounded_scale, render_page, rgb_from_pixmap, export_full_tiff,
                            LAMBERT_31, LAMBERT_LABEL, spatial_reference, projection_functions, crs_label)
 
@@ -27,6 +26,20 @@ _LABEL = re.compile(
 _COMPACT = re.compile(r"^([0-9]{6,7})([NSEW])$",re.IGNORECASE)
 
 
+# Apply only unambiguous names. Single letters whose meaning varies by
+# language (such as O for east or west) must not be silently reinterpreted.
+_HEMISPHERE_NAMES={
+    "N": "north nord norden nördlich nördliche північ північна północ północna settentrionale",
+    "S": "south sud süden süd südlich südliche південь південна południe południowa meridionale",
+    "E": "east est osten ost östlich östliche схід східна wschód wschodnia orientale",
+    "W": "west ouest ovest westen westlich westliche захід західна zachód zachodnia occidentale",
+}
+_HEMISPHERES={word:code for code,names in _HEMISPHERE_NAMES.items() for word in names.split()}
+_HEMISPHERE_WORD="|".join(sorted(_HEMISPHERES,key=len,reverse=True))
+_HEMISPHERE_END=re.compile(rf"(?<![^\W\d])({_HEMISPHERE_WORD})\.?$",re.I)
+_HEMISPHERE_START=re.compile(rf"^({_HEMISPHERE_WORD})\.?\s*(?=\d)",re.I)
+
+
 def read_label(text,axis_hint=None):
     text=text.strip().replace("˚","°").replace("º","°")
     text=re.sub(r"(?<=°)[oO](?=\s*[′’'])","0",text,flags=re.I)
@@ -34,10 +47,15 @@ def read_label(text,axis_hint=None):
         text=text[2:].strip()
     marks={"ПН":"N","ПД":"S","СХ":"E","ЗХ":"W"}
     text=re.sub(r"(Пн|Пд|Сх|Зх)\.?$",lambda m:marks[m[1].upper()],text,flags=re.I)
+    def canonical(match):
+        return _HEMISPHERES[match[1].casefold()]
+    text=_HEMISPHERE_START.sub(canonical,_HEMISPHERE_END.sub(canonical,text))
     prefix=re.fullmatch(r"([NSEW])\s*([0-9].*)",text,re.I)
     if prefix:
         text=prefix[2]+prefix[1]
     unsigned=False
+    if axis_hint=="x" and "°" in text:
+        text=re.sub(r"^O\.?\s*(?=\d)|\s*O\.?$", "", text,flags=re.I)
     if axis_hint and ("°" in text or "º" in text) and not re.search(r"[NSEW]$",text,re.I):
         text+= "E" if axis_hint=="x" else "N"
         unsigned=True
@@ -62,6 +80,44 @@ def read_label(text,axis_hint=None):
     if value > (180 if axis=="x" else 90):
         return None
     return ("u"+axis if unsigned else axis), (-value if hemisphere in "WS" else value)
+
+
+_METRIC_NUMBER=r"[+−-]?(?:[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+|[0-9]{1,10})(?:[.,][0-9]{1,3})?"
+_METRIC_AXIS=r"EASTING|NORTHING|EST|NORD|OSTWERT|NORDWERT|E|N"
+_METRIC=re.compile(rf"\s*(?:(?P<head>{_METRIC_AXIS})\s*[:=]?\s*)?(?P<value>{_METRIC_NUMBER})"
+                   rf"\s*(?P<unit>[mм])?\s*(?P<tail>{_METRIC_AXIS})?\s*",re.I)
+_METRIC_Y={"NORTHING","NORD","NORDWERT","N"}
+
+
+def projected_label(text,hint=None,*,interior=False):
+    match=_METRIC.fullmatch(text)
+    if not match:
+        return None
+    head,tail=((match[k] or "").upper() for k in ("head","tail"))
+    if head and tail and (head in _METRIC_Y)!=(tail in _METRIC_Y):
+        return None
+    value=float(re.sub(r"\s","",match["value"]).replace("−","-").replace(",","."))
+    if not math.isfinite(value) or abs(value)>1e9:
+        return None
+    if head or tail:
+        axis="y" if (head or tail) in _METRIC_Y else "x"
+        if hint and hint!=axis:
+            return None
+        return (axis,value) if match["unit"] or abs(value)>=1000 else None
+    if hint and (match["unit"] or abs(value)>=1000):
+        return hint,value
+    # Bare full-length coordinates inside the sheet still need geometry and
+    # sequence checks, and a projected metric CRS before export.
+    if (match["unit"] and abs(value)>=1000) or (interior and abs(value)>=10000):
+        return "?",value
+    return None
+
+
+def metric_grid_reference(crs):
+    srs=spatial_reference(crs)
+    if not srs.IsProjected() or not math.isclose(srs.GetLinearUnits(),1.,rel_tol=1e-8):
+        raise ValueError("Для сітки в метрах оберіть проєктовану CRS з одиницями в метрах.")
+    return srs
 
 
 def collapse(values, maximum_gap):
@@ -238,30 +294,79 @@ def edge_jobs(page, frame, requested, outside=False):
 
 from .crs_autodetect import legend_reference,printed_crs_codes
 from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages,worker_python,windows_taskkill
-from .local_runtime import OCR_MODELS,ocr_runtime,ocr_command,available_ocr_languages,worker_environment,map_ocr_languages,worker_python,windows_taskkill
 
 
-def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=False,flip=False,rotate_sides=False):
+def interior_tiles(frame,requested):
+    from .pdf_backend import Rect
+    left,top,right,bottom=frame
+    width,height=right-left,bottom-top
+    if min(width,height)<30:
+        return
+    cols=min(4,max(1,math.ceil(width*requested/1200)))
+    rows=min(4,max(1,math.ceil(height*requested/1200)))
+    dx,dy=width/cols,height/rows
+    overlap=min(45,max(14,min(dx,dy)*.12))
+    # Spread early results across the sheet rather than reading only one corner.
+    order=sorted(((row,col) for row in range(rows) for col in range(cols)),
+                 key=lambda cell:((cell[0]+cell[1])%2,cell))
+    for row,col in order:
+        yield Rect(max(left,left+col*dx-overlap),max(top,top+row*dy-overlap),
+                   min(right,left+(col+1)*dx+overlap),min(bottom,top+(row+1)*dy+overlap))
+
+
+def mask_grid_ink(gray,pix,scale,pool):
+    """Remove long, thin grid strokes from an OCR tile, not from the source."""
+    import numpy as np
+    cleaned=gray.copy()
+    for axis,positions in pool.items():
+        original=gray.T if axis=="x" else gray
+        target=cleaned.T if axis=="x" else cleaned
+        offset=pix.x if axis=="x" else pix.y
+        radius=max(2,round(1.5*scale))
+        for pos in positions:
+            approx=round(pos*scale-offset)
+            if not 1<=approx<original.shape[0]-1:
+                continue
+            begin,end=max(1,approx-radius),min(original.shape[0]-1,approx+radius+1)
+            dark=(original[begin:end]<165).mean(axis=1)>.63
+            indices=np.flatnonzero(dark)
+            if not len(indices):
+                continue
+            start,stop=begin+int(indices[0]),begin+int(indices[-1])+1
+            if stop-start>max(3,round(2*scale)):
+                continue
+            # Keep transverse strokes that visibly continue on both sides.
+            transverse=(original[start-1]<175)&(original[stop]<175)
+            target[start:stop,~transverse]=255
+    return cleaned
+
+
+def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=False,
+              turns=(0,0,0,0),languages=None,tiles=None,interior_turn=0,grid_ink=None):
     from . import pdf_backend as fitz
     import numpy as np
     if exe is None:
         exe=ocr_runtime()
     if not exe:
         raise ValueError("OCR недоступне. Перевірте tesserocr у QPIP або наявність Tesseract.")
+    if languages is None:
+        languages=map_ocr_languages(available_ocr_languages(exe))
+    if not languages:
+        raise ValueError("Немає доступних моделей OCR.")
     issues=issues if issues is not None else []
     budget=deadline if deadline is not None else time.monotonic()+60
     from .ocr_parallel import run_ocr_windows
 
     def render(job,filename):
         i,(clip,side)=job
-        axis_hint="x" if side%2==0 else "y"
+        axis_hint=None if side is None else "x" if side%2==0 else "y"
         scale=bounded_scale(clip.width,clip.height,requested,max_pixels=960_000 if outside else 1_650_000,max_side=2800)
         pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),clip=clip,colorspace=fitz.csGRAY,alpha=False)
-        rotation=0 if axis_hint=="x" or not rotate_sides else (1 if side==3 else -1)
-        if flip:
-            rotation=-rotation
-        if rotation:
-            gray=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.width)
+        rotation=interior_turn if side is None else turns[side]
+        if rotation or grid_ink:
+            gray=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.stride)[:,:pix.width]
+            if grid_ink:
+                gray=mask_grid_ink(gray,pix,scale,grid_ink)
             rotated=np.ascontiguousarray(np.rot90(gray,rotation))
             fitz.Pixmap(fitz.csGRAY,rotated.shape[1],rotated.shape[0],rotated.tobytes(),False).save(filename)
             view_width,view_height=rotated.shape[1],rotated.shape[0]
@@ -271,15 +376,17 @@ def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=
         return i,scale,pix.x,pix.y,pix.width,pix.height,rotation,view_width,view_height,axis_hint
 
     def command(filename):
-        return ocr_command(exe,"eng",tsv=True,image=filename)
+        return ocr_command(exe,"+".join(languages),tsv=True,image=filename)
 
-    jobs=enumerate(edge_jobs(page,frame,requested,outside))
+    jobs=(enumerate((clip,None) for clip in tiles) if tiles is not None else
+          ((i,job) for i,job in enumerate(edge_jobs(page,frame,requested,outside))
+           if turns[job[1]] is not None))
     for info,run in run_ocr_windows(jobs,render,command,budget,issues,image_stdin=not isinstance(exe,tuple),cwd=OCR_MODELS):
         i,scale,px,py,pw,ph,rotation,view_width,view_height,axis_hint=info
         if run.returncode:
             raw=run.stderr.decode("utf-8",errors="replace").casefold()
             if "traineddata" in raw or "language" in raw:
-                raise RuntimeError("Tesseract не може завантажити англійську модель eng.")
+                raise RuntimeError("Tesseract не може завантажити потрібні моделі OCR.")
             issues.append("Tesseract не прочитав один із фрагментів")
             continue
         for item in csv.DictReader(io.StringIO(run.stdout.decode("utf-8",errors="replace")),delimiter="\t"):
@@ -290,15 +397,30 @@ def ocr_words(page,frame,exe=None,requested=4,deadline=None,issues=None,outside=
             if min(x,y,view_width-x-a,view_height-y-b)<2:
                 continue
             l,t,r,bot=x,y,x+a,y+b
-            if rotation==1:
-                l,t,r,bot=pw-bot,l,pw-t,r
-            elif rotation==-1:
-                l,t,r,bot=t,ph-r,bot,ph-l
+            l,t,r,bot=unrotate_ocr_box((l,t,r,bot),pw,ph,rotation)
             line=(i,item["block_num"],item["par_num"],item["line_num"],axis_hint)
             yield (l+px)/scale,(t+py)/scale,(r+px)/scale,(bot+py)/scale,text,line,int(item["word_num"])
 
 
-def label_boxes(records):
+def unrotate_ocr_box(box,width,height,turn):
+    left,top,right,bottom=box
+    if turn==1:
+        return width-bottom,left,width-top,right
+    if turn==-1:
+        return top,height-right,bottom,height-left
+    if turn==2:
+        return width-right,height-bottom,width-left,height-top
+    return box
+
+
+def ocr_words_too_far(a,b):
+    # Word order comes from OCR; page-space boxes may run in any direction.
+    gap=max(0,b[0]-a[2],a[0]-b[2],b[1]-a[3],a[1]-b[3])
+    line_height=max(min(a[2]-a[0],a[3]-a[1]),min(b[2]-b[0],b[3]-b[1]))
+    return gap>max(14,1.6*line_height)
+
+
+def label_boxes(records,*,interior=False,projected=False,special=None):
     grouped = {}
     for x,y,r,b,text,line,word in records:
         grouped.setdefault(line,[]).append((x,y,r,b,text,word))
@@ -309,12 +431,33 @@ def label_boxes(records):
             matches = []
             for count in range(1,min(6,len(words)-i)+1):
                 part = words[i:i+count]
-                if count>1 and any(right[0]-left[2]>max(14,1.6*(left[3]-left[1]))
-                                   for left,right in zip(part,part[1:])):
+                if count>1 and any(ocr_words_too_far(first,next_word)
+                                   for first,next_word in zip(part,part[1:])):
                     break
                 hint=group[-1] if len(group)==5 else None
-                coord=read_label(" ".join(p[4] for p in part),hint)
-                if coord and (hint is None or hint==coord[0][-1] or (group[0]=="pdf" and len(coord[0])==1)):
+                text=" ".join(p[4] for p in part)
+                if special=="short":
+                    tick=short_tick(text,hint)
+                    coord=(hint,tick) if tick is not None else None
+                elif special=="mgrs":
+                    point=mgrs_point(text) if re.search(r"\d[A-Za-z ]",text) else None
+                    coord=("mgrs",point) if point is not None else None
+                elif special=="context":
+                    found=map_mgrs_context(text)
+                    coord=("context",next(iter(found))) if len(found)==1 else None
+                elif projected:
+                    coord=projected_label(text,hint if not interior else None,interior=interior)
+                elif interior:
+                    if not any(mark in text for mark in "°º˚"):
+                        continue
+                    coord=read_label(text)
+                    if not coord:
+                        candidate=read_label(text,"x")
+                        coord=("u?",candidate[1]) if candidate and candidate[0]=="ux" else None
+                else:
+                    coord=read_label(text,hint)
+                if coord and (special or interior or hint is None or hint==coord[0][-1] or
+                              (group[0]=="pdf" and len(coord[0])==1)):
                     matches.append((count,coord,part))
             if not matches:
                 i += 1
@@ -350,6 +493,107 @@ def collect_candidates(lines,labels,width,height,frame=None):
         if all(abs(current-value)>1e-7 for current in values):
             values.append(value)
     return pairs
+
+
+def interior_line_pool(lines,frame):
+    l,t,r,b=frame
+    # Only continuous detected lines, not isolated ticks or the frame itself.
+    return {a:tuple(p for p in positions if lo+3<p<hi-3)
+            for a,positions,lo,hi in (("x",lines[0],l,r),("y",lines[1],t,b))}
+
+
+def interior_observations(labels,pool,frame,*,projected=False):
+    left,top,right,bottom=frame
+    result={"x":{},"y":{}}
+    for spec,value,box in labels:
+        x0,y0,x1,y1=box
+        cx,cy=(x0+x1)/2,(y0+y1)/2
+        if not (left+8<cx<right-8 and top+8<cy<bottom-8):
+            continue
+        matches=[]
+        for axis in (("x","y") if spec in ("u?","?") else (spec[-1],)):
+            if not projected and axis=="y" and abs(value)>90:
+                continue
+            start,end=(x0,x1) if axis=="x" else (y0,y1)
+            center=(start+end)/2
+            positions=pool[axis]
+            j=bisect_left(positions,center)
+            candidates=[]
+            for k in (j-1,j):
+                if not 0<=k<len(positions):
+                    continue
+                p=positions[k]
+                spacing=min(p-positions[k-1] if k else math.inf,
+                            positions[k+1]-p if k+1<len(positions) else math.inf)
+                gap=max(0,start-p,p-end)
+                distance=abs(p-center)
+                if gap<=min(8,.12*spacing) and distance<=min(30,.26*spacing,max(8,(end-start)*.66)):
+                    candidates.append((gap+.3*distance,axis,p,(p,cy) if axis=="x" else (cx,p)))
+            matches.extend(candidates)
+        matches.sort()
+        if not matches or (len(matches)>1 and matches[1][0]-matches[0][0]<2):
+            continue
+        score,axis,pos,anchor=matches[0]
+        options=result[axis].setdefault(pos,{})
+        key=(len(spec)>1,round(value,7))
+        if key not in options or score<options[key][0]:
+            options[key]=(score,anchor)
+    return result
+
+
+def add_interior_observations(choices,unsigned,anchors,observed,w,h,*,rescue=False):
+    """Fill missing lines only when the readings form a coherent axis."""
+    import numpy as np
+    count=0
+    for axis,extent in (("x",w),("y",h)):
+        existing=set(choices[axis])|set(unsigned[axis])
+        fixed={p:v[0] for p,v in choices[axis].items() if len(v)==1}
+        magnitudes={p:v[0] for p,v in unsigned[axis].items() if len(v)==1 and p not in fixed}
+        proposed={}
+        for pos,options in observed[axis].items():
+            if pos in existing:
+                continue
+            signed=[key for key in options if not key[0]]
+            if len(signed)==1 and all(abs(signed[0][1])==v for flag,v in options if flag):
+                key=signed[0]
+            elif len(options)==1:
+                key=next(iter(options))
+            else:
+                continue
+            unknown,value=key
+            proposed[pos]=(unknown,value,options[key][1])
+        if not proposed:
+            continue
+        acceptable=[]
+        signs=(1,-1) if magnitudes or any(row[0] for row in proposed.values()) else (1,)
+        for sign in signs:
+            base={**{p:sign*v for p,v in magnitudes.items()},**fixed}
+            points={p:(sign*v if unknown else v) for p,(unknown,v,_) in proposed.items()}
+            if len(base)>=2:
+                px,vals=np.array(sorted(base.items())).T
+                slope,offset=np.polyfit(px,vals,1)
+                if abs(slope)<1e-12:
+                    continue
+                tol=min(3.5,.09*min(np.diff(px)))
+                points={p:v for p,v in points.items() if abs((slope*p+offset-v)/slope)<=tol}
+            combined={p:[v] for p,v in {**base,**points}.items()}
+            if rescue and not base and len(points)>=4 and not coherent_axis(combined,extent):
+                combined,_=reconcile_axis(combined,force=True)
+                points={p:v for p,v in points.items() if p in combined}
+            increasing=axis=="x"
+            expected=sorted(next(iter(v)) for v in combined.values())
+            if not increasing:
+                expected=expected[::-1]
+            ordered=[combined[p][0] for p in sorted(combined)]
+            if points and ordered==expected and coherent_axis(combined,extent):
+                acceptable.append(set(points))
+        keep=set.intersection(*acceptable) if acceptable else set()
+        for p in sorted(keep):
+            unknown,value,anchor=proposed[p]
+            (unsigned if unknown else choices)[axis][p]=[value]
+            anchors[axis][p]=anchor
+            count+=1
+    return count
 
 
 def resolve_ocr_overlap(choices):
@@ -394,7 +638,7 @@ def validate_pairs(pairs,width,height,*,check_linearity=True):
             raise InsufficientGrid(f"Однозначні підписи {'довготи' if axis=='x' else 'широти'}: {len(choice)}. Потрібно ≥3.")
         p,c=np.array(choice).T
         if np.ptp(p)<.22*(width if axis=="x" else height):
-            raise ValueError("Надто мала відстань між підписами. Перевірте підписи на краях карти.")
+            raise ValueError("Надто мала відстань між підписами сітки.")
         slope=float(np.polyfit(p,c,1)[0])
         if len(set(c))<len(c):
             name="Довготи" if axis=="x" else "Широти"
@@ -403,7 +647,7 @@ def validate_pairs(pairs,width,height,*,check_linearity=True):
             raise ValueError(f"{name} {repeated} повторюються. Залиште по одному рядку для кожної координати.")
         if not ((np.diff(c)>0).all() if axis=="x" else (np.diff(c)<0).all()):
             raise ValueError("Координати повторюються або не впорядковані. "
-                             "Перевірте порядок підписів на краях.")
+                             "Перевірте порядок підписів сітки.")
         if not check_linearity:
             continue
         for i in range(len(p)):
@@ -424,11 +668,11 @@ def duplicated_labels(values):
     return any(n>1 for n in ids.values()) or any(len(options)>1 for options in values.values())
 
 
-def reconcile_axis(values):
+def reconcile_axis(values,*,force=False):
     """Keep a position per value, using only an independently consistent sequence."""
     import numpy as np
     from itertools import combinations
-    if not duplicated_labels(values):
+    if not force and not duplicated_labels(values):
         return values,0
     rows=sorted((float(p),round(float(v),7)) for p,options in values.items() for v in options)
     levels=sorted(set(v for _,v in rows))
@@ -962,12 +1206,12 @@ class ModelMismatch(ValueError):
         self.limit_m=limit_m
 
 
-def _evaluate_model(points,groups,width,height,degree,projection=None):
+def _evaluate_model(points,groups,width,height,degree,projection=None,*,native=False,holdout=True):
     import numpy as np
     px,py=points[:,:2].T
     lonlat=points[:,2:]
     project,unproject=projection or (lambda xy:xy,lambda xy:xy)
-    targets=project(lonlat)
+    targets=lonlat if native else project(lonlat)
     x,y=2*px/width-1,2*py/height-1
     X=_basis(x,y,degree)
     def fit(matrix,targets):
@@ -990,20 +1234,25 @@ def _evaluate_model(points,groups,width,height,degree,projection=None):
     det=dx[:,0]*dy[:,1]-dx[:,1]*dy[:,0]
     if np.any(det>=0) or np.max(np.abs(det))>6*np.min(np.abs(det)):
         raise ValueError("Модель створює перевертання або різкі деформації карти.")
+    def residual(predicted,target):
+        if native:
+            return np.linalg.norm(predicted-target,axis=1)
+        return _geo_error(unproject(predicted),target)
+
     residuals=[]
     worst=(0.,None)
     groups=np.asarray(groups)
-    for axis in (0,1):
+    for axis in (range(2) if holdout else ()):
         for line in np.unique(groups[:,axis]):
             outside=groups[:,axis]==line
             local=fit(X[~outside],targets[~outside])
-            errors=_geo_error(unproject(X[outside]@local),lonlat[outside])
+            errors=residual(X[outside]@local,lonlat[outside])
             residuals.extend(errors)
             maximum=float(np.max(errors))
             if maximum>worst[0]:
                 worst=(maximum,("xy"[axis],float(line)))
-    allerr=np.asarray(residuals)
-    train=_geo_error(unproject(X@coeff),lonlat)
+    train=residual(X@coeff,lonlat)
+    allerr=np.asarray(residuals) if holdout else train
     return {"degree":degree,"rmse_m":float(np.sqrt(np.mean(allerr**2))),
             "max_error_m":float(max(np.max(allerr),np.max(train))),"worst_line":worst[1]}
 
@@ -1099,12 +1348,64 @@ def _lambert_frame_fit(detected,pairs,initial,projection,threshold):
             "threshold_m":threshold,"measured_count":len(rows)}
 
 
+def manual_coordinates(controls,target):
+    """Reproject stored GCPs without changing what was entered in the UI."""
+    from osgeo import osr
+    converted=[]
+    transforms={}
+    target.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    for x,y,e,n,crs in controls:
+        if crs not in transforms:
+            transforms[crs]=osr.CoordinateTransformation(spatial_reference(crs),target)
+        try:
+            e,n,*_=transforms[crs].TransformPoint(e,n)
+        except RuntimeError as error:
+            raise ValueError("Не вдалося перетворити координати ручної точки.") from error
+        if not all(math.isfinite(v) for v in (x,y,e,n)):
+            raise ValueError("Не вдалося перетворити координати ручної точки.")
+        converted.append((x,y,e,n))
+    return converted
+
+
+def manual_review(detected,crs):
+    import numpy as np
+    width,height=detected["width"],detected["height"]
+    controls=detected.get("control_points",())
+    if len(controls)<3:
+        raise InsufficientGrid("Додайте щонайменше три ручні точки, що не лежать на одній лінії.")
+    srs=spatial_reference(crs)
+    base=srs.CloneGeogCS() if srs.IsProjected() else srs
+    points=manual_coordinates(controls,base)
+    data=np.asarray(points,dtype=float)
+    if np.any((data[:,0]<0)|(data[:,0]>width)|(data[:,1]<0)|(data[:,1]>height)
+              |(abs(data[:,2])>180)|(abs(data[:,3])>90)):
+        raise ValueError("Ручна точка за межами карти або допустимих координат.")
+    if (len({tuple(v[:2]) for v in points})!=len(points) or
+            len({tuple(v[2:]) for v in points})!=len(points)):
+        raise ValueError("Ручні точки не можуть дублюватися.")
+    if np.ptp(data[:,0])<.15*width or np.ptp(data[:,1])<.15*height:
+        raise ValueError("Розташуйте ручні точки далі одна від одної.")
+    groups=[(-1-i,-1-i) for i in range(len(points))]
+    project=projection_functions(srs) if srs.IsProjected() else None
+    report=_evaluate_model(data,groups,width,height,1,project,holdout=len(points)>=4)
+    return {**report,"model":"Афінна за ручними точками","reference_source":"manual_controls",
+            "points":points,"manual_controls":len(points),"has_holdout":len(points)>=4,
+            "measured_count":len(points)}
+
+
 def analyze_review(detected,pairs,crs=4326):
     import numpy as np
+    controls=detected.get("control_points",())
+    if detected.get("manual_only") or (controls and min(map(len,pairs.values()))<3):
+        return manual_review(detected,crs)
     width,height=detected["width"],detected["height"]
     geometry,moved=adjusted_grid(detected,pairs)
     has_edits=any(moved.values())
-    srs=spatial_reference(crs)
+    native=detected.get("coordinate_mode")=="metres"
+    srs=metric_grid_reference(crs) if native else spatial_reference(crs)
+    mgrs=detected.get("mgrs_epsg")
+    if mgrs is not None and not srs.IsSame(spatial_reference(mgrs)):
+        raise ValueError("CRS не відповідає зоні MGRS на карті.")
     projection=projection_functions(srs) if srs.IsProjected() else None
     pairs,_,_=validate_pairs(pairs,width,height,check_linearity=not (has_edits or projection))
     if has_edits:
@@ -1131,25 +1432,45 @@ def analyze_review(detected,pairs,crs=4326):
                 if px in moved["x"] or py in moved["y"]:
                     active[px,py]=manual.get((px,py),cross_grid(geometry,px,py))
     groups=list(active)
+    degrees=(1,2) if min(len({p[a] for p in groups}) for a in (0,1))>=4 else (1,)
     points=[(x,y,pairs["x"][px],pairs["y"][py]) for (px,py),(x,y) in active.items()]
+    if controls:
+        target=srs.CloneGeogCS() if projection and not native else srs
+        manual_rows=manual_coordinates(controls,target)
+        places={(x,y):i for i,(x,y,_,_) in enumerate(points)}
+        destinations={(e,n):i for i,(_,_,e,n) in enumerate(points)}
+        used=set()
+        for i,(x,y,e,n) in enumerate(manual_rows):
+            by_position=places.get((x,y))
+            if by_position is not None and math.dist(points[by_position][2:],(e,n))>(.03 if native else 1e-7):
+                raise ValueError("Ручна точка суперечить координатам перетину сітки.")
+            match=destinations.get((e,n),by_position)
+            if match is not None:
+                if match in used:
+                    raise ValueError("Ручні точки не можуть дублюватися.")
+                used.add(match)
+                points[match]=(x,y,e,n)
+            else:
+                destinations[e,n]=len(points)
+                used.add(len(points))
+                points.append((x,y,e,n))
+                groups.append((-1-i,-1-i))
     arr=np.asarray(points,dtype=float)
     if not np.isfinite(arr).all() or ((arr[:,0]<0)|(arr[:,0]>width)|(arr[:,1]<0)|(arr[:,1]>height)).any():
         raise ValueError("Деякі контрольні точки опинилися за межами сторінки.")
     if np.ptp(arr[:,0])<width*.34 or np.ptp(arr[:,1])<height*.34:
         raise ValueError("Контрольні точки мають охоплювати більшу частину карти.")
     shortest=min(float(np.min(np.diff(sorted(v.values())))) for v in pairs.values())
-    threshold=max(40,111195*shortest*.028)
-    # A nonlinear fit must have independently swappable lines on both axes.
-    degrees=(1,2) if min(len({p[a] for p in groups}) for a in (0,1))>=4 else (1,)
+    threshold=max(2 if native else 40,shortest*.028*(1 if native else 111195))
     evaluated={}
     for degree in degrees:
         try:
-            evaluated[degree]=_evaluate_model(arr,groups,width,height,degree,projection)
+            evaluated[degree]=_evaluate_model(arr,groups,width,height,degree,projection,native=native)
         except (ValueError,np.linalg.LinAlgError):
             continue
     good={d:r for d,r in evaluated.items() if r["max_error_m"]<=threshold}
     if not good:
-        if crs==LAMBERT_31 and projection:
+        if not controls and not native and crs==LAMBERT_31 and projection:
             try:
                 frame_fit=_lambert_frame_fit(detected,pairs,arr,projection,threshold)
             except (ValueError,np.linalg.LinAlgError):
@@ -1171,11 +1492,21 @@ def analyze_review(detected,pairs,crs=4326):
     model="Афінна" if chosen["degree"]==1 else "Поліном 2-го порядку"
     if projection:
         model+=" у проєкції Ламберта" if crs==LAMBERT_31 else " у вибраній проєкції"
+    if native:
+        geographic=projection[1](arr[:,2:])
+        # The full-resolution exporter accepts decimal degrees in the selected
+        # CRS's base datum and projects them once when fitting the GeoTIFF.
+        points=list(zip(arr[:,0],arr[:,1],*geographic.T))
     return {**chosen,"model":model,"reference_source":"grid_crossings",
-            "points":points,"threshold_m":threshold,"measured_count":len(valid_measured)}
+            "points":points,"threshold_m":threshold,"measured_count":len(valid_measured),
+            "manual_controls":len(controls)}
 
 
 def reference_description(report):
+    if report.get("reference_source")=="manual_controls":
+        return "Ручні контрольні точки"
+    if report.get("manual_controls"):
+        return "Перетини сітки й ручні контрольні точки"
     if report.get("reference_source")=="frame_ticks":
         detail="Координатні поділки на рамці карти"
         if report.get("manual_crossings"):
@@ -1188,7 +1519,7 @@ def error_description(value):
     return "менше 0,01 м" if value<.01 else "≈ "+f"{value:.2f}".replace(".",",")+" м"
 
 
-def _map_inscription_windows(w,h,frame):
+def _map_inscription_windows(w,h,frame,*,rotated=False):
     """Prioritize narrow, readable strips along the actual map frame."""
     if frame is None or len(frame)!=4:
         left,top,right,bottom=0,0,w,h
@@ -1201,6 +1532,23 @@ def _map_inscription_windows(w,h,frame):
     def job(a,b,c,d,turn=0):
         return (max(0,a),max(0,b),min(w,c),min(h,d)),turn
     chunks=((0,.58),(.42,1))
+    inset_boxes=((.64,0,1,.34),(0,.62,.43,1),(.57,.62,1,1),(0,0,.42,.34),
+                 (.29,.64,.73,1),(.29,0,.73,.32),(0,.30,.33,.73),(.67,.29,1,.73))
+    if rotated:
+        # Cover every orientation near corners early, then use the strips.
+        for a,b,c,d in inset_boxes[:4]:
+            for turn in (2,1,-1):
+                yield job(a*w,b*h,c*w,d*h,turn)
+        for u,v in chunks:
+            for y in (bottom,top):
+                for turn in (2,1,-1):
+                    yield job(u*w,y-band_y,v*w,y+band_y,turn)
+            yield job(left-band_x,u*h,left+band_x,v*h,2)
+            yield job(right-band_x,u*h,right+band_x,v*h,2)
+        for a,b,c,d in inset_boxes[4:]:
+            for turn in (2,1,-1):
+                yield job(a*w,b*h,c*w,d*h,turn)
+        return
     # The overlapping pieces include both the frame and a little either side.
     for u,v in chunks:
         for y in (bottom,top):
@@ -1219,8 +1567,7 @@ def _map_inscription_windows(w,h,frame):
     # Check ordinary legend boxes and insets too, under the same OCR deadline.
     if max(w,h)<1100:
         yield job(0,0,w,h)
-    for a,b,c,d in ((.64,0,1,.34),(0,.62,.43,1),(.57,.62,1,1),(0,0,.42,.34),
-                    (.29,.64,.73,1),(.29,0,.73,.32),(0,.30,.33,.73),(.67,.29,1,.73)):
+    for a,b,c,d in inset_boxes:
         yield job(a*w,b*h,c*w,d*h)
 
 
@@ -1244,7 +1591,6 @@ def detect_legend_reference(page,frame=None):
     if not chosen:
         return (*initial,"текст PDF")
     w,h=page.rect.width,page.rect.height
-    patches=_map_inscription_windows(w,h,frame)
     def render(job,filename):
         bounds,turn=job
         rect=fitz.Rect(*bounds)
@@ -1262,14 +1608,13 @@ def detect_legend_reference(page,frame=None):
     uncertain=False
     printed_conflict=False
     try:
-        primary=tuple(lang for lang in ("ukr","eng") if lang in langs)
-        passes=[primary] if primary else []
-        if not primary or set(primary)!=set(chosen):
-            passes.append(chosen)
-        for group in passes:
-            def command(filename):
-                return ocr_command(exe,"+".join(group),image=filename)
-            for _,result in run_ocr_windows(patches,render,command,time.monotonic()+12,[],image_stdin=not isinstance(exe,tuple),cwd=OCR_MODELS):
+        def command(filename):
+            return ocr_command(exe,"+".join(chosen),image=filename)
+        # Restart with a fresh iterator when testing rotated legend tiles.
+        for rotated in (False,True):
+            patches=_map_inscription_windows(w,h,frame,rotated=rotated)
+            for _,result in run_ocr_windows(patches,render,command,time.monotonic()+12,[],
+                                            image_stdin=not isinstance(exe,tuple),cwd=OCR_MODELS):
                 if result.returncode:
                     continue
                 recognized=result.stdout.decode("utf-8",errors="replace")
@@ -1319,11 +1664,153 @@ def detect_legend_reference(page,frame=None):
     return (*initial,"текст PDF")
 
 
+def read_interior_ocr(page,frame,pool,deadline,issues,*,alternative,metric_labels,mgrs_labels,context_labels):
+    engine=ocr_runtime()
+    if not engine:
+        return []
+    languages=map_ocr_languages(available_ocr_languages(engine))
+    if not languages or not any(pool.values()):
+        return []
+    size=max(page.rect.width,page.rect.height)
+    requested=min(4.6,max(2.,3500/size))
+    tiles=tuple(interior_tiles(frame,requested))
+    labels=[]
+    turns=(0,1,-1,2)
+    for index,turn in enumerate(turns):
+        left=deadline-time.monotonic()
+        if left<1:
+            break
+        share=left if index==len(turns)-1 else min(left,max(2.5,left*(.40 if index==0 else .33)))
+        records=list(ocr_words(page,frame,exe=engine,requested=requested,
+                     deadline=time.monotonic()+share,issues=issues,languages=languages,
+                     tiles=tiles,interior_turn=turn,grid_ink=pool))
+        labels.extend(label_boxes(records,interior=True))
+        metric_labels.extend(label_boxes(records,interior=True,projected=True))
+        mgrs_labels.extend(label_boxes(records,special="mgrs"))
+        context_labels.update(value for _,value,_ in label_boxes(records,special="context"))
+        if not alternative and index==0:
+            observations=interior_observations(labels,pool,frame)
+            metric_observations=interior_observations(metric_labels,pool,frame,projected=True)
+            if any(all(len(rows[a])>=3 for a in ("x","y")) for rows in (observations,metric_observations)):
+                break
+    return labels
+
+
+def mgrs_matches(labels,pool,frame):
+    """Associate whole references only with a single nearby grid crossing."""
+    by_crs={}
+    left,top,right,bottom=frame
+    for _,(epsg,east,north,precision),(x0,y0,x1,y1) in labels:
+        cx,cy=(x0+x1)/2,(y0+y1)/2
+        if not (left<=cx<=right and top<=cy<=bottom):
+            continue
+        candidates=[]
+        for axis,lo,hi in (("x",x0,x1),("y",y0,y1)):
+            center=(lo+hi)/2
+            near=sorted((max(0,lo-p,p-hi)+.18*abs(center-p),p) for p in pool[axis]
+                        if max(0,lo-p,p-hi)<=11)
+            if not near or (len(near)>1 and near[1][0]-near[0][0]<3):
+                break
+            candidates.append(near[0][1])
+        if len(candidates)!=2:
+            continue
+        x,y=candidates
+        bucket=by_crs.setdefault(epsg,({"x":{},"y":{}},{ "x":{},"y":{}}))
+        for axis,pos,value,anchor in (("x",x,east,(x,y)),("y",y,north,(x,y))):
+            options=bucket[0][axis].setdefault(pos,[])
+            if value not in options:
+                options.append(value)
+            bucket[1][axis].setdefault(pos,anchor)
+    return by_crs
+
+
+def projected_axis_ready(rows,extent,axis):
+    if any(len(v)!=1 for v in rows.values()) or not coherent_axis(rows,extent):
+        return False
+    values=[v[0] for _,v in sorted(rows.items())]
+    return values==sorted(values,reverse=axis=="y")
+
+
+def add_short_ticks(edge,labels,lines,frame,w,h,*,square=None):
+    if not labels:
+        return 0
+    # Collect the positions using normal frame geometry, retaining each
+    # reading's precision and explicit kilometre suffix.
+    keyed=collect_candidates(lines,[(axis,index,box) for index,(axis,_,box) in enumerate(labels)],w,h,frame)
+    added=0
+    for axis in ("x","y"):
+        fixed={p:v[0] for p,v in edge[axis].items()
+               if len(v)==1 and (square is None or abs(v[0])>=100000)}
+        model=None
+        if len(fixed)>=2:
+            import numpy as np
+            x,y=np.asarray(sorted(fixed.items())).T
+            slope,offset=np.polyfit(x,y,1)
+            tolerance=min(3.5,.09*min(np.diff(x)))*abs(slope)
+            if abs(slope)>0 and np.max(abs(x*slope+offset-y))<=tolerance:
+                model=(slope,offset,max(.05,tolerance),x[0]-np.max(np.diff(x)),x[-1]+np.max(np.diff(x)))
+        rows=dict(edge[axis])
+        for pos,indices in keyed[axis].items():
+            if pos in fixed or not indices:
+                continue
+            candidates=set()
+            for index in indices:
+                _,tick,_=labels[index]
+                if square is not None:
+                    value=mgrs_tick(square,tick,axis)
+                    if model is not None and value is not None and abs(value-(model[0]*pos+model[1]))>model[2]:
+                        value=None
+                elif model is not None and model[3]<=pos<=model[4]:
+                    value=complete_suffix(tick,model[0]*pos+model[1],model[2])
+                else:
+                    value=None
+                if value is not None:
+                    candidates.add(value)
+            if len(candidates)==1:
+                rows[pos]=[next(iter(candidates))]
+        if projected_axis_ready(rows,w if axis=="x" else h,axis):
+            added+=sum(rows[p]!=edge[axis].get(p) for p in rows)
+            edge[axis]=rows
+    return added
+
+
+def projected_readings(metric_edge,metric_inner,lines,pool,frame,w,h,*,short=(),mgrs=(),contexts=()):
+    edge=visible_candidates(collect_candidates(lines,[row for row in metric_edge if row[0] in ("x","y")],w,h,frame))
+    anchors={"x":{},"y":{}}
+    add_interior_observations(edge,{"x":{},"y":{}},anchors,
+            interior_observations(metric_inner,pool,frame,projected=True),w,h,rescue=True)
+    if len(contexts)==1:
+        try:
+            square=mgrs_square(next(iter(contexts)))
+        except (ValueError,RuntimeError):
+            square=None
+    else:
+        square=None
+    if square is not None:
+        # A square must actually explain shortened ticks. Do not let a
+        # reference printed as a legend example relabel a full metric grid.
+        contextual={axis:dict(rows) for axis,rows in edge.items()}
+        count=add_short_ticks(contextual,short,lines,frame,w,h,square=square)
+        if count and all(projected_axis_ready(contextual[a],extent,a)
+                         for a,extent in (("x",w),("y",h))):
+            return contextual,anchors,square[0],count
+    mgrs_grids=mgrs_matches(mgrs,pool,frame)
+    if len(mgrs_grids)==1:
+        epsg,(rows,marks)=next(iter(mgrs_grids.items()))
+        if (square is None or epsg==square[0]) and all(
+                projected_axis_ready(rows[a],extent,a) for a,extent in (("x",w),("y",h))):
+            return rows,marks,epsg,0
+    count=add_short_ticks(edge,short,lines,frame,w,h)
+    if all(projected_axis_ready(edge[a],extent,a) for a,extent in (("x",w),("y",h))):
+        return edge,anchors,None,count
+    return None
+
+
 VECTOR_STAGE="Аналіз векторної сітки…"
 RASTER_STAGE="Пошук сітки на зображенні…"
 
 
-def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
+def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternative=False,mgrs_context=None):
     from . import pdf_backend as fitz
     stage=progress or (lambda _:None)
     stage("Відкриття сторінки PDF…")
@@ -1332,7 +1819,7 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
             raise ValueError("PDF не має сторінок.")
         page=doc[0]
         w,h=page.rect.width,page.rect.height
-        if raster_only:
+        if raster_only or (alternative and not mgrs_context):
             segments=[]
             lines=[[],[]]
         else:
@@ -1370,27 +1857,75 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
                     base.insert(i,v)
             candidates.append(base)
         stage("Пошук підписів координат…")
-        all_labels=list(label_boxes(word_records(page,frame)))
+        records=[] if alternative and not mgrs_context else list(word_records(page,frame))
+        all_labels=list(label_boxes(records))
+        inner_labels=list(label_boxes(records,interior=True))
+        metric_edge=list(label_boxes(records,projected=True))
+        metric_inner=[] if alternative and not mgrs_context else list(label_boxes(word_records(page),interior=True,projected=True))
+        metric_edge.extend(metric_inner)
+        short=list(label_boxes(records,special="short"))
+        context_labels=map_mgrs_context(page.get_text("text"))
+        if mgrs_context:
+            mgrs_square(mgrs_context)
+            context_labels.add("".join(mgrs_context.upper().split()).lstrip("0"))
+        mgrs_labels=list(label_boxes(records,special="mgrs"))
+        long_lines=interior_line_pool(lines,frame)
+        ocr_started=None
         choices=collect_candidates(candidates,[(a,v,r) for a,v,r in all_labels if len(a)==1],w,h,frame)
         unsigned={"x":{},"y":{}}
-        mode="текст і лінії PDF" if vector else "растрові лінії й текст PDF"
+        mode=("Альтернативне OCR" if alternative else
+              "текст і лінії PDF" if vector else "растрові лінії й текст PDF")
         warning=""
         issues=[]
         unsigned_candidates=collect_candidates(candidates,
                     [(a[-1],v,r) for a,v,r in all_labels if len(a)>1],w,h,frame)
-        if min(sum(bool(choices[axis][p]) or bool(unsigned_candidates[axis][p])
-                   for p in choices[axis]) for axis in choices)<3:
+        provisional_signed=visible_candidates(choices)
+        provisional_unsigned=visible_candidates(unsigned_candidates)
+        if inner_labels:
+            add_interior_observations(provisional_signed,provisional_unsigned,{"x":{},"y":{}},
+                    interior_observations(inner_labels,long_lines,frame),w,h)
+        readable=min(len({p for bank in (provisional_signed,provisional_unsigned)
+                          for p,values in bank[axis].items() if len(values)==1})
+                     for axis in ("x","y"))
+        def metric_readings():
+            return projected_readings(metric_edge,metric_inner,candidates,long_lines,frame,w,h,
+                                      short=short,mgrs=mgrs_labels,contexts=context_labels)
+        metric=metric_readings() if readable<3 or mgrs_context else None
+        if (alternative and not mgrs_context) or ((readable<3 or mgrs_context) and metric is None):
             try:
                 stage("OCR підписів на краях…")
                 overview=min(4.,2600/max(w,h))
                 second=min(4.,max(overview*1.9,1.8))
-                deadline=time.monotonic()+70
-                for requested,outside,rotate,flip in dict.fromkeys(
-                     ((overview,True,False,False),(overview,True,True,False),
-                      (second,False,True,False),(second,False,True,True),(second,False,False,False))):
-                    labels=list(label_boxes(ocr_words(page,frame,requested=requested,
-                        outside=outside,deadline=deadline,issues=issues,rotate_sides=rotate,flip=flip)))
+                ocr_started=time.monotonic()
+                # Reserve time for interior tiles even if edge OCR is slow.
+                deadline=ocr_started+(36 if alternative else 42)
+                upright=(0,0,0,0)
+                facing=(0,-1,0,1)
+                opposite=(0,1,0,-1)
+                inverted=(2,2,2,2)
+                vertical_captions=((1,None,-1,None),(-1,None,1,None))
+                standard=((overview,True,upright),(overview,True,facing),
+                          (second,False,facing),(second,False,opposite),(second,False,upright),
+                          (second,False,inverted),*((second,False,t) for t in vertical_captions))
+                # The deeper pass tries horizontal and vertical text in both
+                # directions, even if the first orientation saw three labels.
+                detailed=min(5.,max(second*1.25,2.5))
+                alternate=tuple((detailed,False,t) for t in
+                                (facing,opposite,upright,inverted,*vertical_captions))
+                engine=ocr_runtime()
+                if not engine:
+                    raise ValueError("OCR недоступне. Перевірте tesserocr у QPIP або наявність Tesseract.")
+                languages=map_ocr_languages(available_ocr_languages(engine))
+                for requested,outside,turns in alternate if alternative else standard:
+                    optical_records=list(ocr_words(page,frame,exe=engine,requested=requested,
+                        outside=outside,deadline=deadline,issues=issues,turns=turns,languages=languages))
+                    labels=list(label_boxes(optical_records))
                     all_labels.extend(labels)
+                    metric_edge.extend(label_boxes(optical_records,projected=True))
+                    metric_inner.extend(label_boxes(optical_records,interior=True,projected=True))
+                    short.extend(label_boxes(optical_records,special="short"))
+                    mgrs_labels.extend(label_boxes(optical_records,special="mgrs"))
+                    context_labels.update(value for _,value,_ in label_boxes(optical_records,special="context"))
                     optical=collect_candidates(candidates,[(a,v,r) for a,v,r in labels if len(a)==1],w,h,frame)
                     optical=resolve_ocr_overlap(optical)
                     for axis in choices:
@@ -1398,17 +1933,20 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
                             if not choices[axis][pos]:
                                 choices[axis][pos]=values
                     available=collect_candidates(candidates,[(a[-1],v,r) for a,v,r in all_labels if len(a)>1],w,h,frame)
-                    if min(sum(len(choices[axis][p])==1 or len(available[axis][p])==1
-                               for p in choices[axis]) for axis in choices)>=3:
+                    if not alternative and min(sum(len(choices[axis][p])==1 or len(available[axis][p])==1
+                                                   for p in choices[axis]) for axis in choices)>=3:
+                        break
+                    if (not alternative or mgrs_context) and metric_readings():
                         break
                     if deadline-time.monotonic()<2:
                         break
-                mode="OCR підписів"
+                if not alternative:
+                    mode="OCR підписів"
                 unsigned=visible_candidates(collect_candidates(candidates,
                     [(a[-1],v,r) for a,v,r in all_labels if len(a)>1],w,h,frame))
                 if issues:
                     warning="OCR може бути неповним: "+"; ".join(dict.fromkeys(issues))+"."
-            except (ValueError,RuntimeError,OSError) as error:
+            except (ValueError,RuntimeError,OSError,subprocess.TimeoutExpired) as error:
                 warning=f"OCR не завершився: {error}"
         unsigned=visible_candidates(collect_candidates(candidates,
                     [(a[-1],v,r) for a,v,r in all_labels if len(a)>1],w,h,frame))
@@ -1444,16 +1982,56 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
                         anchors[axis][position]=((position,(t,b)[side]) if axis=="x" else ((l,r)[side],position))
                 mode+="; підписи за окремими краями"
             filtered=max(filtered,mixed_count-sum(len(v) for v in (*choices.values(),*unsigned.values()))) if any(choices.values()) or any(unsigned.values()) else filtered
+        if geometry is None:
+            count=add_interior_observations(choices,unsigned,anchors,
+                    interior_observations(inner_labels,long_lines,frame),w,h)
+            missing={axis:tuple(p for p in long_lines[axis]
+                               if p not in choices[axis] and p not in unsigned[axis])
+                     for axis in ("x","y")}
+            if mgrs_context and metric is None:
+                metric=metric_readings()
+            if any(missing.values()) and ((alternative and not mgrs_context) or metric is None):
+                stage("OCR підписів усередині карти…")
+                try:
+                    inner_issues=[]
+                    deadline=(ocr_started+70 if ocr_started is not None else time.monotonic()+28)
+                    optical=read_interior_ocr(page,frame,long_lines,deadline,inner_issues,
+                                              alternative=alternative,metric_labels=metric_inner,
+                                              mgrs_labels=mgrs_labels,context_labels=context_labels)
+                    inner_labels.extend(optical)
+                    count+=add_interior_observations(choices,unsigned,anchors,
+                            interior_observations(inner_labels,long_lines,frame),w,h)
+                    if inner_issues and not any(choices.values()) and not any(unsigned.values()):
+                        warning=("OCR може бути неповним: "+"; ".join(inner_issues)+". "+warning).strip()
+                except (ValueError,RuntimeError,OSError,subprocess.TimeoutExpired) as error:
+                    warning=(f"OCR не завершився: {error}. "+warning).strip()
+            if count:
+                warning=(f"Підписи всередині карти: {count}. "+warning).strip()
+        coordinate_mode="degrees"
+        mgrs_epsg=None
+        if mgrs_context or min(len(set(choices[a])|set(unsigned[a])) for a in choices)<3:
+            metric=metric_readings()
+            if mgrs_context and (metric is None or metric[2]!=mgrs_square(mgrs_context)[0]
+                                 or len(context_labels)>1):
+                raise ValueError("Не знайдено узгодженої сітки для вказаного квадрата MGRS.")
+            if metric is not None:
+                choices,anchors,mgrs_epsg,short_count=metric
+                unsigned={"x":{},"y":{}}
+                geometry=None
+                coordinate_mode="metres"
+                mode="Сітка MGRS" if mgrs_epsg is not None else "Координатна сітка в метрах"
+                warning=(f"Відновлено скорочених підписів: {short_count}." if short_count else "")
+                filtered=0
         if filtered:
             warning=(f"Відхилено підписів або дублікатів OCR: {filtered}. "+warning).strip()
         for axis,labels in unsigned.items():
             choices[axis].update({p:[] for p in labels if p not in choices[axis]})
         if not any(choices.values()):
-            if all_labels:
+            if all_labels or inner_labels:
                 warning=("Не вдалося зіставити підписи з поділками сітки. "
                          +warning).strip()
             else:
-                warning=("Не знайдено підписів у градусах. Сітки в метрах не підтримуються. "+warning).strip()
+                warning=("Не знайдено узгоджених підписів координатної сітки. "+warning).strip()
         if not fitz.NATIVE:
             for axis, positions in zip(("x","y"), candidates):
                 if len(choices[axis]) < 3:
@@ -1465,8 +2043,31 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False):
         if read_legend:
             stage("Визначення CRS за написами карти…")
         legend=detect_legend_reference(page,frame) if read_legend else (None,"не визначено","")
+        legend=merge_mgrs_reference(legend,mgrs_epsg)
     anchors=review_anchors(anchors,choices,unsigned,geometry,all_labels,frame)
-    return {"pairs":choices,"geometry":geometry,"measured_points":measured,"frame":frame,"anchors":anchors,"unsigned":unsigned,"mode":mode,"width":w,"height":h,"warning":warning,"legend_crs":legend}
+    return {"pairs":choices,"geometry":geometry,"measured_points":measured,"frame":frame,"anchors":anchors,"unsigned":unsigned,"mode":mode,"width":w,"height":h,"warning":warning,"legend_crs":legend,
+            **({"coordinate_mode":coordinate_mode} if coordinate_mode=="metres" else {}),
+            **({"mgrs_epsg":mgrs_epsg} if mgrs_epsg is not None else {})}
+
+
+def merge_mgrs_reference(legend,epsg):
+    if epsg is None:
+        return legend
+    value,status,_=legend
+    if status=="потрібно підтвердити":
+        return None,status,"MGRS"
+    if value is not None:
+        try:
+            selected=spatial_reference(value)
+            expected=spatial_reference(epsg)
+            compatible=(expected.IsSame(selected) or
+                        (status=="визначено лише систему підписів"
+                         and expected.CloneGeogCS().IsSameGeogCS(selected)))
+        except (ValueError,RuntimeError):
+            compatible=False
+        if not compatible:
+            return None,"потрібно підтвердити","MGRS"
+    return epsg,"визначено","MGRS"
 
 
 class GridReadingCancelled(InterruptedError):
@@ -1481,17 +2082,9 @@ def _log_legend_failure(reason):
         logging.getLogger(__name__).warning("%s",message)
     else:
         QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
-def _log_legend_failure(reason):
-    message=f"Optional CRS detection failed ({reason}). Grid coordinates were retained."
-    try:
-        from qgis.core import QgsMessageLog, Qgis
-    except ImportError:
-        logging.getLogger(__name__).warning("%s",message)
-    else:
-        QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
 
 
-def _grid_worker(pdf,folder,raster_only=False):
+def _grid_worker(pdf,folder,raster_only=False,*,alternative=False,mgrs_context=None):
     root=Path(folder)
     def report(text):
         try:
@@ -1501,22 +2094,18 @@ def _grid_worker(pdf,folder,raster_only=False):
         except OSError:
             pass
     try:
-        result=detect_grid(pdf,read_legend=False,progress=report,raster_only=raster_only)
-        write_result(root/"grid.json",result,grid=True)
+        result=detect_grid(pdf,read_legend=False,progress=report,raster_only=raster_only,
+                           alternative=alternative,mgrs_context=mgrs_context)
         write_result(root/"grid.json",result,grid=True)
     except Exception as error:
-        write_result(root/"error.json",str(error))
         write_result(root/"error.json",str(error))
         return
     report("Визначення CRS за написами карти…")
     try:
         from . import pdf_backend as fitz
         with fitz.open(pdf) as doc:
-            result["legend_crs"]=detect_legend_reference(doc[0],result["frame"])
-        write_result(root/"final.json",result,grid=True)
-    except Exception as error:
-        # Keep the already-published grid and tell the supervisor to log the failure.
-        write_result(root/"legend-error.json",type(error).__name__)
+            result["legend_crs"]=merge_mgrs_reference(
+                detect_legend_reference(doc[0],result["frame"]),result.get("mgrs_epsg"))
         write_result(root/"final.json",result,grid=True)
     except Exception as error:
         # Keep the already-published grid and tell the supervisor to log the failure.
@@ -1548,13 +2137,11 @@ def _stop_worker(process):
 
 
 def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
-                      vector_timeout=14,worker_script=None):
+                      vector_timeout=14,worker_script=None,alternative=False,mgrs_context=None):
     """Supervise native PDF rendering and OCR with separate wall-clock budgets."""
     from . import pdf_backend
     with tempfile.TemporaryDirectory(prefix="geopdf-") as folder:
         root=Path(folder)
-        script=Path(worker_script or Path(__file__).with_name("worker_entry.py")).resolve(strict=True)
-        python=worker_python()
         script=Path(worker_script or Path(__file__).with_name("worker_entry.py")).resolve(strict=True)
         python=worker_python()
         opts={"creationflags":getattr(subprocess,"CREATE_NO_WINDOW",0)} if os.name=="nt" else {"start_new_session":True}
@@ -1562,9 +2149,13 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                                pdf_backend._pymupdf if pdf_backend.NATIVE else None)
         def launch(raster=False):
             args=[python,str(script),"--read-worker",str(pdf),folder]
-            args=[python,str(script),"--read-worker",str(pdf),folder]
             if raster:
                 args.append("--raster")
+            elif alternative:
+                args.append("--alternative")
+            if mgrs_context:
+                mgrs_square(mgrs_context)
+                args.append("--mgrs-square="+"".join(mgrs_context.upper().split()))
             # The verified Python path runs the plugin worker; the PDF is only a data argument.
             return subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,  # nosec B603
                                     stderr=subprocess.DEVNULL,env=env,**opts)
@@ -1574,7 +2165,7 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
         grid_ready=None
         stage="Підготовка PDF…"
         stage_started=now
-        raster=False
+        raster=alternative and not mgrs_context
         try:
             while True:
                 if cancel.is_set():
@@ -1589,10 +2180,8 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     pass
                 if (not raster and stage==VECTOR_STAGE and time.monotonic()<deadline
                         and not (root/"grid.json").is_file()
-                        and not (root/"grid.json").is_file()
                         and (time.monotonic()-stage_started>=vector_timeout or process.poll() is not None)):
                     _stop_worker(process)
-                    for name in ("stage.txt","stage-next.txt","grid.json","final.json","error.json","legend-error.json"):
                     for name in ("stage.txt","stage-next.txt","grid.json","final.json","error.json","legend-error.json"):
                         (root/name).unlink(missing_ok=True)
                     stage="Перехід до аналізу зображення…"
@@ -1605,21 +2194,8 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                 if (root/"error.json").is_file():
                     raise ValueError(read_result(root/"error.json"))
                 if grid_ready is None and (root/"grid.json").is_file():
-                if (root/"final.json").is_file():
-                    return read_result(root/"final.json",grid=True)
-                if (root/"error.json").is_file():
-                    raise ValueError(read_result(root/"error.json"))
-                if grid_ready is None and (root/"grid.json").is_file():
                     grid_ready=time.monotonic()
                 current=time.monotonic()
-                legend_error=root/"legend-error.json"
-                if grid_ready is not None and (legend_error.is_file() or current-grid_ready>=legend_timeout or process.poll() is not None):
-                    # The worker may have finished since the initial final-file check.
-                    if (root/"final.json").is_file():
-                        return read_result(root/"final.json",grid=True)
-                    _log_legend_failure(read_result(legend_error) if legend_error.is_file()
-                                        else "timed out or ended without a result")
-                    data=read_result(root/"grid.json",grid=True)
                 legend_error=root/"legend-error.json"
                 if grid_ready is not None and (legend_error.is_file() or current-grid_ready>=legend_timeout or process.poll() is not None):
                     # The worker may have finished since the initial final-file check.
@@ -1636,7 +2212,6 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                 if process.poll() is not None:
                     # A result can be published between the file check and process exit.
                     if any((root/name).is_file() for name in ("grid.json","final.json","error.json")):
-                    if any((root/name).is_file() for name in ("grid.json","final.json","error.json")):
                         continue
                     raise RuntimeError(f"Зчитування перервано. Етап: {stage}")
                 cancel.wait(.06)
@@ -1652,6 +2227,7 @@ def export_reviewed(pdf,output,detected,pairs,epsg=4326,*,crop_box=None,legend_b
     return {"mode":detected["mode"],"longitude":len(pairs["x"]),"latitude":len(pairs["y"]),
             "model":analysis["model"],"rmse_m":analysis["rmse_m"],"max_error_m":analysis["max_error_m"],
             "reference_description":reference_description(analysis),
+            "has_holdout":analysis.get("has_holdout",True),
             "epsg":epsg if isinstance(epsg,int) else None,
             "crs_label":crs_label(epsg),"render_dpi":full["dpi"],"width_px":full["width"],"height_px":full["height"]}
 

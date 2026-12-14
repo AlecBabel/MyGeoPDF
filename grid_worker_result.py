@@ -40,9 +40,20 @@ def _records(items, key, value):
 
 
 def _decode_grid(data):
-    if not isinstance(data, dict) or set(data) != _FIELDS:
+    if not isinstance(data, dict) or set(data)-{"coordinate_mode","mgrs_epsg"} != _FIELDS:
         raise ValueError("Invalid grid schema")
     result = {}
+    if "coordinate_mode" in data:
+        if data["coordinate_mode"] not in ("degrees","metres"):
+            raise ValueError("Invalid grid coordinate mode")
+        result["coordinate_mode"]=data["coordinate_mode"]
+    if "mgrs_epsg" in data:
+        epsg=data["mgrs_epsg"]
+        if type(epsg) is not int or not (32601<=epsg<=32660 or 32701<=epsg<=32760):
+            raise ValueError("Invalid MGRS zone")
+        if result.get("coordinate_mode")!="metres":
+            raise ValueError("MGRS requires the metric mode")
+        result["mgrs_epsg"]=epsg
     for field in _TEXT:
         if not isinstance(data[field], str):
             raise ValueError("Invalid text field")
