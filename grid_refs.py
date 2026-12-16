@@ -14,6 +14,23 @@ _CONTEXT_ON_MAP=re.compile(r"\bMGRS\s*[:=]?\s*("+_HEAD+r")(?![A-Z0-9]|[ \t]+[0-9
 _ADDRESS=re.compile(r"^"+_HEAD+r"\s*(\d{1,10})(?:\s+(\d{1,5}))?$",re.I)
 
 
+def mgrs_zone_for_crs(crs):
+    """Return the matching WGS 84 UTM EPSG code, or None."""
+    if crs is None:
+        return None
+    try:
+        ref=spatial_reference(crs)
+        if not ref.IsProjected():
+            return None
+        zone=ref.GetUTMZone()
+        if not 1<=abs(zone)<=60:
+            return None
+        epsg=(32600 if zone>0 else 32700)+abs(zone)
+        return epsg if ref.IsSame(spatial_reference(epsg)) else None
+    except (ValueError,RuntimeError):
+        return None
+
+
 @lru_cache(maxsize=120)
 def _utm_inverse(epsg):
     return projection_functions(spatial_reference(epsg))[1]

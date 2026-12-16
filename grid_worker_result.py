@@ -40,7 +40,7 @@ def _records(items, key, value):
 
 
 def _decode_grid(data):
-    if not isinstance(data, dict) or set(data)-{"coordinate_mode","mgrs_epsg"} != _FIELDS:
+    if not isinstance(data, dict) or set(data)-{"coordinate_mode","mgrs_epsg","edge_captions","paired_edge_offsets"} != _FIELDS:
         raise ValueError("Invalid grid schema")
     result = {}
     if "coordinate_mode" in data:
@@ -54,6 +54,18 @@ def _decode_grid(data):
         if result.get("coordinate_mode")!="metres":
             raise ValueError("MGRS requires the metric mode")
         result["mgrs_epsg"]=epsg
+    if "edge_captions" in data:
+        rows=data["edge_captions"]
+        if not isinstance(rows,list) or len(rows)>2048:
+            raise ValueError("Invalid edge captions")
+        result["edge_captions"]=[]
+        for row in rows:
+            if (not isinstance(row,(list,tuple)) or len(row)!=4 or row[0] not in ("x","y")
+                    or type(row[2]) is not int or row[2] not in (0,1)
+                    or type(row[3]) is not str or not 0<len(row[3])<=96
+                    or not row[3].isprintable()):
+                raise ValueError("Invalid edge caption record")
+            result["edge_captions"].append((row[0],_number(row[1]),row[2],row[3]))
     for field in _TEXT:
         if not isinstance(data[field], str):
             raise ValueError("Invalid text field")
@@ -72,7 +84,7 @@ def _decode_grid(data):
     result["measured_points"] = _records(data["measured_points"],
                                          lambda position: _numbers(position, 2),
                                          lambda position: _numbers(position, 2))
-    for field in _AXIAL:
+    for field in _AXIAL | ({"paired_edge_offsets"} & data.keys()):
         axes = data[field]
         if field == "geometry" and axes is None:
             result[field] = None
@@ -92,7 +104,7 @@ def _encode_grid(data):
     result["frame"] = _numbers(data["frame"], 4)
     result["measured_points"] = [(_numbers(key, 2), _numbers(value, 2))
                                  for key, value in data["measured_points"].items()]
-    for field in _AXIAL:
+    for field in _AXIAL | ({"paired_edge_offsets"} & data.keys()):
         axes = data[field]
         if axes is not None:
             result[field] = {axis: [(_number(key), _numbers(value)) for key, value in records.items()]

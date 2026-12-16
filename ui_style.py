@@ -35,6 +35,7 @@ QLabel[geoRole="muted"] {{ color: {muted}; }}
 QLabel[geoRole="accent"] {{ color: {accent}; }}
 QLabel[geoState="ready"] {{ color: {success}; font-weight: bold; }}
 QLabel[geoState="blocked"] {{ color: {danger}; font-weight: bold; }}
+QLabel[geoState="warning"] {{ color: {ring}; font-weight: bold; }}
 QLabel[geoState="pending"] {{ color: {text}; font-weight: bold; }}
 
 QPushButton {{

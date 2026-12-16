@@ -4,7 +4,6 @@ import csv
 import io
 import math
 import os
-import logging
 import signal
 import sys
 import time
@@ -14,6 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .diagnostics import log_error
 from .grid_worker_result import read_result, write_result
 from .grid_refs import (complete_suffix,map_mgrs_context,mgrs_point,mgrs_square,mgrs_tick,short_tick)
 from .georef_export import (bounded_scale, render_page, rgb_from_pixmap, export_full_tiff,
@@ -42,6 +42,11 @@ _HEMISPHERE_START=re.compile(rf"^({_HEMISPHERE_WORD})\.?\s*(?=\d)",re.I)
 
 def read_label(text,axis_hint=None):
     text=text.strip().replace("˚","°").replace("º","°")
+    # At small scan sizes the trailing minute mark can disappear. Accept
+    # this only with a visible degree sign and an axis or explicit direction.
+    missing_minute=re.fullmatch(r"([0-9]{1,3}°\s*[0-9]{1,2})(?:\s*([NSEW]))?",text,re.I)
+    if missing_minute and (axis_hint or missing_minute[2]):
+        text=missing_minute[1]+"′"+(missing_minute[2] or "")
     text=re.sub(r"(?<=°)[oO](?=\s*[′’'])","0",text,flags=re.I)
     if re.match(r"^\s*[EN]:",text,re.I):
         text=text[2:].strip()
@@ -171,8 +176,10 @@ def map_frame(lines,width,height):
         trim=max(1.2,size*.001)
         low=[v for v in axis if trim<v<=size*.18]
         high=[v for v in axis if size*.82<=v<size-trim]
-        result.append((min(low) if low else (min(axis) if axis else 0),
-                     max(high) if high else (max(axis) if axis else size)))
+        # An isolated frame edge does not also define its opposite edge.
+        # Skewed or cropped sheets often expose just one axis-aligned border.
+        result.append((min(low) if low else 0.,
+                       max(high) if high else size))
     (left,right),(top,bottom)=result
     return left,top,right,bottom
 
@@ -420,7 +427,7 @@ def ocr_words_too_far(a,b):
     return gap>max(14,1.6*line_height)
 
 
-def label_boxes(records,*,interior=False,projected=False,special=None):
+def label_boxes(records,*,interior=False,projected=False,special=None,captions=None):
     grouped = {}
     for x,y,r,b,text,line,word in records:
         grouped.setdefault(line,[]).append((x,y,r,b,text,word))
@@ -463,8 +470,11 @@ def label_boxes(records,*,interior=False,projected=False,special=None):
                 i += 1
                 continue
             count,(axis,value),part = matches[-1]
-            yield axis,value,(min(p[0] for p in part),min(p[1] for p in part),
-                              max(p[2] for p in part),max(p[3] for p in part))
+            box=(min(p[0] for p in part),min(p[1] for p in part),
+                 max(p[2] for p in part),max(p[3] for p in part))
+            if captions is not None:
+                captions.append((axis,value,box," ".join(p[4] for p in part),projected))
+            yield axis,value,box
             i += count
 
 
@@ -764,7 +774,216 @@ def filter_alignment(signed,unsigned):
     return changes
 
 
-def trace_raster_line(dark,axis,seed,near,far,scale):
+def unlabelled_grid_geometry(page,frame):
+    """Find probable line families without inventing coordinate values."""
+    import numpy as np
+    l,t,r,b=frame
+    if min(r-l,b-t)<90:
+        return None
+    pix,scale=render_page(page,min(1.7,1550/max(page.rect.width,page.rect.height)))
+    rgb=rgb_from_pixmap(pix)
+    left,top,right,bottom=(round(v*scale) for v in frame)
+    left,top=max(0,left),max(0,top)
+    rgb=rgb[top:bottom,left:right]
+    if min(rgb.shape[:2])<90:
+        return None
+    intensity=rgb.max(axis=2)
+    neutral=np.ptp(rgb,axis=2)
+    del rgb,pix
+
+    def family(ink):
+        length,breadth=ink.shape
+        sample=np.linspace(length*.07,length*.93,min(108,length),dtype=int)
+        row,col=np.nonzero(ink[sample])
+        y=sample[row]
+        padding=round(length*.23)+4
+        buckets=breadth+2*padding
+        possible=[]
+        increment=1/max(220,int(length*.76))
+        for slope in np.linspace(-.18,.18,math.ceil(.36/increment)+1):
+            pos=col-np.rint((y-length/2)*slope).astype(int)+padding
+            votes=np.bincount(pos,minlength=buckets)
+            remaining=np.flatnonzero(votes>=len(sample)*.49)
+            if not len(remaining):
+                continue
+            for key in remaining[np.argsort(votes[remaining])[-9:]]:
+                midpoint=int(key-padding)
+                if not .075*breadth<midpoint<.925*breadth:
+                    continue
+                predicted=np.rint(midpoint+(sample-length/2)*slope).astype(int)
+                inside=(predicted>=2)&(predicted<breadth-2)
+                hit=np.zeros(len(sample),dtype=bool)
+                for dx in (-1,0,1):
+                    hit[inside] |= ink[sample[inside],predicted[inside]+dx]
+                quarters=[float(part.mean()) for part in np.array_split(hit,4)]
+                if min(quarters)>=.50 and hit.mean()>=.74:
+                    possible.append((float(hit.mean())+.15*min(quarters),float(slope),midpoint))
+        strong=[]
+        for score,slope,mid in sorted(possible,reverse=True):
+            if all(abs(mid-other[2])>max(12,.028*breadth) for other in strong):
+                strong.append((score,slope,mid))
+        groups=[]
+        for _,slope,_ in strong:
+            group=sorted((p for p in strong if abs(p[1]-slope)<.019),key=lambda p:p[2])
+            if len(group)<2 or group[-1][2]-group[0][2]<.18*breadth:
+                continue
+            if len(group)>2:
+                gaps=np.diff([p[2] for p in group])
+                gap=min(gaps)
+                if any(abs(d/gap-round(d/gap))*gap>max(5.,gap*.12) for d in gaps):
+                    continue
+            groups.append(group)
+        return max(groups,key=lambda g:(len(g),sum(p[0] for p in g)),default=[])
+
+    for cutoff,chroma,min_lines in ((145,45,4),(209,26,5)):
+        crop=(intensity<cutoff)&(neutral<chroma)
+        vertical=family(crop)
+        horizontal=family(crop.T)
+        if (vertical and horizontal and len(vertical)+len(horizontal)>=min_lines
+                and abs(float(np.median([v[1] for v in vertical]))+
+                        float(np.median([v[1] for v in horizontal])))<=.065):
+            break
+    else:
+        return None
+    lines={"x":{},"y":{}}
+    for axis,rows in (("x",vertical),("y",horizontal)):
+        for _,slope,midpoint in rows[:12]:
+            if axis=="x":
+                reference=t
+                intercept=(left+midpoint)/scale-slope*(top+crop.shape[0]/2)/scale
+            else:
+                reference=r
+                intercept=(top+midpoint)/scale-slope*(left+crop.shape[1]/2)/scale
+            lines[axis][round(slope*reference+intercept,3)]=(slope,intercept)
+    return lines
+
+
+def read_probable_edge_labels(page,frame,geometry,choices,unsigned,anchors,issues,*,captions=None):
+    """Read a single small label at each intersection with a visible margin."""
+    import numpy as np
+    from . import pdf_backend as fitz
+    from .ocr_parallel import run_ocr_windows
+
+    runtime=ocr_runtime()
+    if not runtime:
+        return 0
+    available=available_ocr_languages(runtime)
+    languages=map_ocr_languages(available)
+    if not languages:
+        return 0
+    # A single numeric label is normally clearer with one model. Keep the
+    # configured language when it is available to read local hemisphere letters.
+    lang=languages[0]
+    w,h=page.rect.width,page.rect.height
+    left,top,right,bottom=frame
+    depth=min(28.,max(16.,min(w,h)*.023))
+    jobs=[]
+    for axis in ("x","y"):
+        size=h if axis=="x" else w
+        extent=w if axis=="x" else h
+        edges=(top,bottom) if axis=="x" else (left,right)
+        for side,edge in enumerate(edges):
+            outside=(size-edge) if side else edge
+            if outside<8:
+                continue
+            lo,hi=(edge+1,min(size,edge+depth)) if side else (max(0,edge-depth),edge-1)
+            positions=sorted((slope*edge+offset,key) for key,(slope,offset) in geometry[axis].items())
+            for i,(pos,key) in enumerate(positions):
+                if choices[axis].get(key) or unsigned[axis].get(key):
+                    continue
+                adjacent=[abs(pos-positions[j][0]) for j in (i-1,i+1) if 0<=j<len(positions)]
+                radius=min(36.,max(23.,extent*.026),min(adjacent,default=180)*.38)
+                a,b=max(0,pos-radius),min(extent,pos+radius)
+                if b-a<20:
+                    continue
+                clip=fitz.Rect(a,lo,b,hi) if axis=="x" else fitz.Rect(lo,a,hi,b)
+                turns=(0,2) if axis=="x" else (1,-1)
+                for turn in turns:
+                    jobs.append((axis,key,side,turn,clip,(pos,edge) if axis=="x" else (edge,pos)))
+
+    def render(job,filename):
+        axis,key,side,turn,clip,point,scale=job
+        pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),clip=clip,colorspace=fitz.csGRAY,alpha=False)
+        gray=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.stride)[:,:pix.width]
+        padded=np.ascontiguousarray(np.pad(np.rot90(gray,turn),12,constant_values=255))
+        fitz.Pixmap(fitz.csGRAY,padded.shape[1],padded.shape[0],padded.tobytes(),False).save(filename)
+        return axis,key,side,point
+
+    def command(filename):
+        return ocr_command(runtime,lang,psm=7,image=filename)
+
+    found={}
+    deadline=time.monotonic()+12
+
+    def collect(batch):
+        for (axis,key,side,point),run in run_ocr_windows(
+                batch,render,command,deadline,issues,
+                image_stdin=not isinstance(runtime,tuple),cwd=OCR_MODELS):
+            if run.returncode:
+                continue
+            raw=run.stdout.decode("utf-8",errors="replace").strip()
+            original=raw
+            # A minute mark is often read as ! at low resolution. Correct it
+            # only when both the degree sign and minute digits are present.
+            raw=re.sub(r"(°\s*\d{1,2})!$",r"\1′",raw)
+            if not re.search(r"[°º˚]",raw):
+                continue
+            label=read_label(raw,axis)
+            if label and label[0][-1]==axis:
+                found.setdefault((axis,key),{})[(label[0],round(label[1],8))]=(point,original)
+
+    collect([(*job,4) for job in jobs[:40]])
+    pending=[job for job in jobs if job[:2] not in found]
+    collect([(*job,6) for job in pending[:24]])
+    count=0
+    for (axis,key),options in found.items():
+        if len(options)!=1:
+            continue
+        (kind,value),(point,original)=next(iter(options.items()))
+        if captions is not None:
+            captions.append((kind,value,(*point,*point),original,False))
+        if len(kind)>1:
+            unsigned[axis][key]=[value]
+        else:
+            choices[axis][key]=[value]
+        anchors[axis][key]=point
+        count+=1
+    return count
+
+
+def fill_probable_grid(likely,choices,unsigned,anchors,labels,frame):
+    """Preserve recognized labels; attach blanks only to plausible physical lines."""
+    if not likely:
+        return None
+    known={a:dict(anchors[a]) for a in ("x","y")}
+    review_anchors(known,choices,unsigned,None,labels,frame)
+    output={"x":{},"y":{}}
+    lines={"x":{},"y":{}}
+    for axis in ("x","y"):
+        used=set()
+        for pos,values in choices[axis].items():
+            x,y=known[axis].get(pos,((pos,frame[1]) if axis=="x" else (frame[2],pos)))
+            width_coord=x if axis=="x" else y
+            cross=y if axis=="x" else x
+            matches=[(abs(m*cross+b-width_coord),k) for k,(m,b) in likely[axis].items() if k not in used]
+            if not matches:
+                return None
+            distance,key=min(matches)
+            if distance>12:
+                return None
+            used.add(key)
+            m,b=likely[axis][key]
+            known[axis][pos]=(m*cross+b,cross) if axis=="x" else (cross,m*cross+b)
+            output[axis][pos]=values
+            lines[axis][pos]=(m,b)
+        for key,line in likely[axis].items():
+            if key not in used and all(abs(key-existing)>8 for existing in output[axis]):
+                output[axis][key]=[]
+                lines[axis][key]=line
+    return output,lines,known
+
+
+def trace_raster_line(dark,axis,seed,near,far,scale,*,expected_far=None,corridor=8.):
     """Fit a visibly continuous straight grid line seeded at a labelled edge."""
     import numpy as np
     img=dark if axis=="x" else dark.T
@@ -772,8 +991,10 @@ def trace_raster_line(dark,axis,seed,near,far,scale):
     if min(pixels)<0 or max(pixels)>=img.shape[0] or np.ptp(pixels)<45:
         return None
     frac=(pixels/scale-near)/(far-near)
-    narrow=max(4,min(26,round(20*scale)))
-    span=max(5,int(abs(far-near)*scale*.16))
+    guided=expected_far is not None
+    narrow=max(3,round(corridor*scale)) if guided else max(4,min(26,round(20*scale)))
+    base_drift=(expected_far-seed)*scale if guided else 0.
+    span=2*narrow if guided else max(5,int(abs(far-near)*scale*.16))
     choice=None
     for d0,steps in ((None,2),(0,1)):
         if d0 is None:
@@ -784,7 +1005,12 @@ def trace_raster_line(dark,axis,seed,near,far,scale):
             drift=np.arange(choice[1]-3,choice[1]+4)
         ss,ds=np.meshgrid(start,drift,indexing="ij")
         ss,ds=ss.ravel(),ds.ravel()
-        indexes=np.rint(seed*scale+ss[:,None]+ds[:,None]*frac[None,:]).astype(int)
+        if guided:
+            inside=(abs(ss)<=narrow)&(abs(ss+ds)<=narrow)
+            ss,ds=ss[inside],ds[inside]
+            if not len(ss):
+                return None
+        indexes=np.rint(seed*scale+ss[:,None]+(base_drift+ds[:,None])*frac[None,:]).astype(int)
         valid=(indexes>=1)&(indexes<img.shape[1]-1)
         t=np.clip(indexes,1,img.shape[1]-2)
         exact=img[pixels[None,:],t]
@@ -793,17 +1019,103 @@ def trace_raster_line(dark,axis,seed,near,far,scale):
         # Short streets, or strokes in only half the map, do not make grid lines.
         parts=np.column_stack([q.mean(axis=1) for q in np.array_split(dark_near,4,axis=1)])
         mean=parts.mean(axis=1)
-        best=int(np.argmax(mean+.10*(exact&valid).mean(axis=1)-.0015*np.abs(ss)))
+        penalty=(np.abs(ss)+np.abs(ss+ds))*.003 if guided else .0015*np.abs(ss)
+        best=int(np.argmax(mean+.10*(exact&valid).mean(axis=1)-penalty))
         choice=(int(ss[best]),int(ds[best]),float(mean[best]),float(parts[best].min()))
     dx,change,confidence,weakest=choice
     if confidence<.70 or weakest<.47:
         return None
-    slope=change/scale/(far-near)
+    slope=(base_drift+change)/scale/(far-near)
     at_edge=seed+dx/scale
     return slope,at_edge-slope*near
 
 
-def traced_grid(page,frame,labels,segments):
+def refine_paired_strokes(page,frame,geometry):
+    """Trace only within a corridor around each paired label projection."""
+    import numpy as np
+    pix,scale=render_page(page,min(2.,2000/max(page.rect.width,page.rect.height)))
+    rgb=rgb_from_pixmap(pix)
+    ink=(rgb.max(axis=2)<198)&(np.ptp(rgb,axis=2)<39)
+    del pix,rgb
+    left,top,right,bottom=frame
+    corrected={a:dict(lines) for a,lines in geometry.items()}
+    confirmed={"x":set(),"y":set()}
+    for axis,near,far in (("x",top,bottom),("y",left,right)):
+        keys=sorted(geometry[axis])
+        for i,key in enumerate(keys):
+            m,k=geometry[axis][key]
+            neighbors=keys[max(0,i-1):i]+keys[i+1:i+2]
+            spacing=min((abs((m-geometry[axis][j][0])*edge+k-geometry[axis][j][1])
+                         for j in neighbors for edge in (near,far)),default=100.)
+            width=min(10.,spacing*.22)
+            if width<2 or i>=32:
+                continue
+            actual=trace_raster_line(ink,axis,m*near+k,near,far,scale,
+                                     expected_far=m*far+k,corridor=width)
+            if actual is None:
+                continue
+            corrected[axis][key]=actual
+            confirmed[axis].add(key)
+        for edge in (near,far):
+            offsets=[corrected[axis][key][0]*edge+corrected[axis][key][1] for key in keys]
+            if any(b<=a for a,b in zip(offsets,offsets[1:])):
+                corrected[axis]=dict(geometry[axis])
+                confirmed[axis].clear()
+                break
+    return corrected,confirmed
+
+
+def joined_vector_grid_lines(segments,frame):
+    """Recover a straight stroke split into many genuinely collinear PDF paths."""
+    from collections import defaultdict
+    left,top,right,bottom=frame
+    buckets={"x":defaultdict(list),"y":defaultdict(list)}
+    limits={"x":(top,bottom,left,right),"y":(left,right,top,bottom)}
+    for p,q in segments:
+        dx,dy=q.x-p.x,q.y-p.y
+        axis="x" if abs(dy)>abs(dx) else "y"
+        cross0,cross1,along0,along1=(p.y,q.y,p.x,q.x) if axis=="x" else (p.x,q.x,p.y,q.y)
+        start,end,lo,hi=limits[axis]
+        extent=end-start
+        delta=cross1-cross0
+        if not 3<=abs(delta)<.67*extent:
+            continue
+        slope=(along1-along0)/delta
+        if abs(slope)>.17:
+            continue
+        midpoint=along0+slope*((start+end)*.5-cross0)
+        a=max(start,min(cross0,cross1))
+        b=min(end,max(cross0,cross1))
+        if b-a<3 or not lo<midpoint<hi:
+            continue
+        # Quantize each fragment at the frame midpoint so distant segments of
+        # the same tilted stroke fall into the same group.
+        buckets[axis][(round(slope/.008),round(midpoint/2))].append((a,b,slope,midpoint))
+    result={"x":[],"y":[]}
+    for axis,groups in buckets.items():
+        start,end,_,_=limits[axis]
+        extent=end-start
+        for rows in groups.values():
+            if len(rows)<4:
+                continue
+            rows.sort()
+            first,stop=rows[0][:2]
+            covered=stop-first
+            largest_gap=0.
+            for a,b,_,_ in rows[1:]:
+                largest_gap=max(largest_gap,a-stop)
+                covered+=max(0.,b-max(stop,a))
+                stop=max(stop,b)
+            if (first-start>.13*extent or end-stop>.13*extent or
+                    largest_gap>.14*extent or covered<.62*extent):
+                continue
+            slope=sorted(row[2] for row in rows)[len(rows)//2]
+            midpoint=sorted(row[3] for row in rows)[len(rows)//2]
+            result[axis].append((slope,midpoint-slope*(start+end)*.5))
+    return result
+
+
+def traced_grid(page,frame,labels,segments,*,vector_only=False):
     """Recover intersections only if both labelled sets can be followed across the map."""
     import numpy as np
     l,t,r,b=frame
@@ -820,6 +1132,9 @@ def traced_grid(page,frame,labels,segments):
             m=delta/long
             k=p.x-m*p.y if axis=="x" else p.y-m*p.x
             vector[axis].append((m,k))
+    if segments:
+        for axis,joined in joined_vector_grid_lines(segments,frame).items():
+            vector[axis].extend(joined)
     pix=None
     seen={"x":[],"y":[]}
     for spec,value,(x0,y0,x1,y1) in labels:
@@ -847,6 +1162,8 @@ def traced_grid(page,frame,labels,segments):
         if best is not None and abs(best[0]*near+best[1]-along)>limit:
             best=None
         if best is None:
+            if vector_only:
+                continue
             if pix is None:
                 pix,scale=render_page(page,min(2,1600/max(page.rect.width,page.rect.height)))
                 rgb=rgb_from_pixmap(pix)
@@ -870,13 +1187,11 @@ def traced_grid(page,frame,labels,segments):
     for axis in axes:
         keep=set(signed[axis])|set(unsigned[axis])
         axes[axis]={p:line for p,line in axes[axis].items() if p in keep}
-    if min(map(len,axes.values()))<3:
+    if not all(axes.values()):
         return None
     # Lines must appear in the same order at both edges, without crossings
     # between members of a single family.
     for axis,rows in axes.items():
-        if len(rows)<3:
-            return None
         opposite=b if axis=="x" else l
         other=[m*opposite+k for p,(m,k) in sorted(rows.items())]
         if not (np.diff(other)>0).all():
@@ -907,6 +1222,28 @@ def consistent_geometry(signed,unsigned,width,height):
         validate_pairs(trial,width,height)
     except ValueError:
         return False
+    return True
+
+
+def sparse_traced_preview(geometry,signed,unsigned):
+    """Accept coherent traced lines for preview below the export minimum."""
+    if not (0<min(map(len,geometry.values()))<3):
+        return False
+    for axis,rows in geometry.items():
+        evidence=[]
+        for pos in sorted(rows):
+            a,b=signed[axis].get(pos,[]),unsigned[axis].get(pos,[])
+            if len(a)>1 or len(b)>1 or not (a or b):
+                return False
+            if a and b and abs(abs(a[0])-b[0])>1e-7:
+                return False
+            evidence.append((a[0] if a else b[0],bool(a)))
+        def coherent(sign):
+            values=[v if known else sign*v for v,known in evidence]
+            expected=sorted(values,reverse=axis=="y")
+            return values==expected and len(set(values))==len(values)
+        if not any(coherent(sign) for sign in (1,-1)):
+            return False
     return True
 
 
@@ -993,7 +1330,48 @@ def selected_banks(banks):
     return select
 
 
-def paired_geometry(banks,frame,w,h):
+EDGE_LABEL_MODE="Сітка за підписами на протилежних краях"
+
+
+def opposite_label_geometry(labels,frame,w,h):
+    """Infer graticule strokes from matching edge labels, not from map pixels."""
+    left,top,right,bottom=frame
+    banks={(axis,side):{"signed":{},"unsigned":{}}
+           for axis in ("x","y") for side in (0,1)}
+    for axis,edges,extent,limits in (
+            ("x",(top,bottom),w,(left,right)),("y",(left,right),h,(top,bottom))):
+        low,high=limits
+        span=edges[1]-edges[0]
+        if span<30 or high-low<30:
+            return None
+        band=min(55.,max(10.,span*.06))
+        inset=min(16.,.045*(high-low))
+        same_value={}
+        for spec,value,box in labels:
+            if spec[-1]!=axis:
+                continue
+            x0,y0,x1,y1=box
+            across=(y0+y1)/2 if axis=="x" else (x0+x1)/2
+            along=(x0+x1)/2 if axis=="x" else (y0+y1)/2
+            if not low+inset<=along<=high-inset:
+                continue
+            side=side_key(axis,box,frame)
+            if abs(across-edges[side])>band:
+                continue
+            kind="unsigned" if len(spec)>1 else "signed"
+            same_value.setdefault((side,kind,round(value,7)),[]).append(along)
+        for (side,kind,value),positions in same_value.items():
+            if max(positions)-min(positions)>3.:
+                continue
+            pos=round(sum(positions)/len(positions),3)
+            banks[axis,side][kind].setdefault(pos,[]).append(value)
+        for side in (0,1):
+            for kind,rows in banks[axis,side].items():
+                banks[axis,side][kind]={p:v for p,v in rows.items() if len(v)==1}
+    return paired_geometry(banks,frame,w,h,require_slant=False)
+
+
+def paired_geometry(banks,frame,w,h,*,require_slant=True):
     l,t,r,b=frame
     lines={"x":{},"y":{}}
     signed={"x":{},"y":{}}
@@ -1005,7 +1383,13 @@ def paired_geometry(banks,frame,w,h):
         for kind,output in (("signed",signed),("unsigned",unsigned)):
             first={round(v[0],7):p for p,v in banks[axis,0][kind].items()}
             last={round(v[0],7):p for p,v in banks[axis,1][kind].items()}
-            for value in sorted(first.keys()&last.keys()):
+            shared=first.keys()&last.keys()
+            if not require_slant and shared:
+                if not (coherent_axis({first[v]:[v] for v in shared},w if axis=="x" else h)
+                        and coherent_axis({last[v]:[v] for v in shared},w if axis=="x" else h)
+                        and sorted(shared,key=first.get)==sorted(shared,key=last.get)):
+                    continue
+            for value in sorted(shared):
                 p,q=first[value],last[value]
                 slope=(q-p)/(far-near)
                 if abs(slope)>.23:
@@ -1017,7 +1401,7 @@ def paired_geometry(banks,frame,w,h):
                 lines[axis][position]=(slope,k)
                 output[axis][position]=[value]
                 substantial|=abs(q-p)>5
-    if not substantial or min(map(len,lines.values()))<3:
+    if (require_slant and not substantial) or min(map(len,lines.values()))<3:
         return None
     if not consistent_geometry(signed,unsigned,w,h):
         return None
@@ -1069,6 +1453,74 @@ def review_anchors(anchors,choices,unsigned,geometry,labels,frame):
     return anchors
 
 
+def grid_frame_exits(axis,line,frame):
+    """Clip an infinite grid line to the frame; never project invalid exits to corners."""
+    left,top,right,bottom=frame
+    start,end,low,high=(top,bottom,left,right) if axis=="x" else (left,right,top,bottom)
+    slope,offset=line
+    if not (start<end and low<high and math.isfinite(slope) and math.isfinite(offset)):
+        return ()
+    if abs(slope)<1e-12:
+        if not low<offset<high:
+            return ()  # lines along the frame do not pass through the map
+        first,last=start,end
+    else:
+        p,q=sorted(((low-offset)/slope,(high-offset)/slope))
+        first,last=max(start,p),min(end,q)
+    if last-first<=1e-7:
+        return ()  # touching a corner alone is not an exit pair
+    output=[]
+    for cross in (first,last):
+        # side is None on transverse edges: their printed text was not matched
+        # as an axis-specific label and must never be shown as a detection.
+        side=0 if abs(cross-start)<1e-7 else 1 if abs(cross-end)<1e-7 else None
+        along=slope*cross+offset
+        output.append((along,cross,side) if axis=="x" else (cross,along,side))
+    return tuple(output)
+
+
+def grid_edge_captions(choices,unsigned,geometry,frame,captions,metric=False):
+    """Keep literal text only when it matches a detected line and its own edge."""
+    left,top,right,bottom=frame
+    output={}
+    for axis,edges,span in (("x",(top,bottom),bottom-top),("y",(left,right),right-left)):
+        family=geometry[axis] if geometry else {}
+        for spec,value,box,text,projected in captions:
+            if metric!=projected or spec[-1]!=axis:
+                continue
+            text=" ".join(text.split())[:96]
+            if not text or not text.isprintable():
+                continue
+            x0,y0,x1,y1=box
+            across,along=((y0+y1)/2,(x0+x1)/2) if axis=="x" else ((x0+x1)/2,(y0+y1)/2)
+            side=side_key(axis,box,frame)
+            edge=edges[side]
+            if abs(across-edge)>min(55.,max(12.,.06*span)):
+                continue
+            width=x1-x0 if axis=="x" else y1-y0
+            matches=[]
+            for pos,values in choices[axis].items():
+                if len(spec)>1:
+                    expected=unsigned[axis].get(pos,[]) + [abs(v) for v in values]
+                else:
+                    expected=values
+                if not any(abs(value-v)<=1e-6 for v in expected):
+                    continue
+                m,k=family.get(pos,(0.,pos))
+                distance=abs(m*edge+k-along)
+                if distance<=min(30.,max(10.,width*.8)):
+                    matches.append((distance,pos))
+            matches.sort()
+            if not matches or (len(matches)>1 and matches[1][0]-matches[0][0]<3):
+                continue
+            distance,pos=matches[0]
+            key=(axis,pos,side)
+            rank=(distance,abs(across-edge))
+            if key not in output or rank<output[key][0]:
+                output[key]=(rank,text)
+    return [(axis,pos,side,text) for (axis,pos,side),(_,text) in sorted(output.items())[:2048]]
+
+
 def cross_grid(geometry,px,py):
     if not geometry:
         return px,py
@@ -1105,7 +1557,7 @@ def locate_crossings(page,geometry,choices,frame):
     """Measure locally visible crossings instead of treating all projections as observed."""
     import numpy as np
     xs,ys=[spaced(choices[a],11) for a in ("x","y")]
-    if min(len(xs),len(ys))<3:
+    if not xs or not ys:
         return {}
     pix,scale=render_page(page,min(2.,2400/max(page.rect.width,page.rect.height)))
     rgb=rgb_from_pixmap(pix)
@@ -1164,8 +1616,11 @@ def interior_markers(detected):
         for py in pairs["y"]:
             calculated=cross_grid(geometry,px,py)
             x,y=measured.get((px,py),calculated)
-            if l+.08*(r-l)<x<r-.08*(r-l) and t+.08*(b-t)<y<b-.08*(b-t):
-                valid.append((x,y,px,py,(px,py) in measured))
+            verified=(px,py) in measured
+            sparse=min(len(pairs["x"]),len(pairs["y"]))<3
+            margin=.015 if verified or (sparse and geometry) else .08
+            if l+margin*(r-l)<x<r-margin*(r-l) and t+margin*(b-t)<y<b-margin*(b-t):
+                valid.append((x,y,px,py,verified))
     shown=[]
     # Pick well-separated on-map points, preferring actually measured crossings.
     wx,hy=max(1,r-l),max(1,b-t)
@@ -1253,31 +1708,89 @@ def _evaluate_model(points,groups,width,height,degree,projection=None,*,native=F
                 worst=(maximum,("xy"[axis],float(line)))
     train=residual(X@coeff,lonlat)
     allerr=np.asarray(residuals) if holdout else train
+    if not np.isfinite(allerr).all() or not np.isfinite(train).all():
+        raise ValueError("Не вдалося обчислити скінченну нев’язку.")
     return {"degree":degree,"rmse_m":float(np.sqrt(np.mean(allerr**2))),
             "max_error_m":float(max(np.max(allerr),np.max(train))),"worst_line":worst[1]}
 
 
-def _lambert_frame_fit(detected,pairs,initial,projection,threshold):
-    """Fit degree-labelled ticks as partial observations, without invented crossings."""
+def _lambert_frame_fit(detected,pairs,initial,projection,threshold,*,manual_controls=(),active=None):
+    """Fit partial grid observations together with full, reviewed control points."""
     import numpy as np
     project,unproject=projection
     width,height=detected["width"],detected["height"]
     anchors=detected.get("anchors",{})
     manual=detected.get("manual_anchors",{})
+    paired=detected.get("paired_edge_offsets")
+    drawn=detected.get("manual_line_samples",{})
+    left,top,right,bottom=detected.get("frame",(0.,0.,width,height))
     rows=[]
     for axis,name in enumerate(("x","y")):
+        edges=(top,bottom) if axis==0 else (left,right)
         for key,value in pairs[name].items():
-            where=manual.get((name,key),anchors.get(name,{}).get(key))
-            if where is not None:
-                rows.append((*where,axis,value,(name,key)))
-    frame_ticks=len(rows)
-    # Reviewed interior points can support (and veto) a fit, never OCR estimates.
-    for (px,py),(x,y) in detected.get("manual_points",{}).items():
-        if px in pairs["x"] and py in pairs["y"]:
-            rows.extend(((x,y,0,pairs["x"][px],("x",px)),
-                         (x,y,1,pairs["y"][py],("y",py))))
-    if min(len({r[-1] for r in rows if r[2]==a}) for a in (0,1))<4:
+            adjusted=manual.get((name,key))
+            offsets=(paired or {}).get(name,{}).get(key)
+            if adjusted is not None:
+                locations=(adjusted,)
+            elif (name,key) in drawn:
+                locations=drawn[name,key]
+            elif offsets is not None:
+                locations=tuple((p,edge) if axis==0 else (edge,p)
+                                for p,edge in zip(offsets,edges))
+            else:
+                where=anchors.get(name,{}).get(key)
+                locations=() if where is None else (where,)
+            rows.extend((*xy,axis,value,((name,key),)) for xy in locations)
+    frame_ticks=sum(row[-1][0] not in drawn for row in rows)
+    has_drawn=frame_ticks<len(rows)
+    if min(len({r[-1][0] for r in rows if r[2]==a}) for a in (0,1))<(3 if paired or drawn else 4):
         return None
+
+    manual_points=detected.get("manual_points",{})
+    overrides=detected.get("grid_point_values",{})
+    omitted=detected.get("excluded_crossings",set())
+    measured=detected.get("measured_points",{})
+    full_pairs=[]
+    def add_point(x,y,lon,lat,memberships):
+        full_pairs.append((len(rows),len(rows)+1))
+        rows.extend(((x,y,0,lon,memberships),(x,y,1,lat,memberships)))
+
+    def xy_key(a,b):
+        return (round(a,7),round(b,7))
+
+    manual_places={xy_key(x,y) for x,y,_,_ in manual_controls}
+    manual_destinations={xy_key(lon,lat) for _,_,lon,lat in manual_controls}
+    explicit_count=0
+    # Automatic calculated crossings are never evidence. An explicitly edited
+    # crossing is a reviewed constraint using its current position and values.
+    keys=dict.fromkeys((*manual_points,*(measured if paired else ()),*overrides))
+    for px,py in keys:
+        key=(px,py)
+        if key in omitted:
+            continue
+        changed=key in overrides or key in manual_points
+        if not changed and (("x",px) in manual or ("y",py) in manual):
+            continue
+        edits=overrides.get(key,{})
+        lon=edits.get(0,pairs["x"].get(px))
+        lat=edits.get(1,pairs["y"].get(py))
+        where=(active or {}).get(key,manual_points.get(key,measured.get(key)))
+        if where is None or lon is None or lat is None:
+            continue
+        if xy_key(*where) in manual_places or xy_key(lon,lat) in manual_destinations:
+            continue  # A directly placed point takes precedence over the same tie.
+        add_point(*where,lon,lat,(("x",px),("y",py)))
+        explicit_count+=int(changed)
+
+    lon_groups={round(v,7):("x",key) for key,v in pairs["x"].items()}
+    lat_groups={round(v,7):("y",key) for key,v in pairs["y"].items()}
+    for i,(x,y,lon,lat) in enumerate(manual_controls):
+        memberships=[("control",i)]
+        for group in (lon_groups.get(round(lon,7)),lat_groups.get(round(lat,7))):
+            if group is not None:
+                memberships.append(group)
+        add_point(x,y,lon,lat,tuple(memberships))
+
     data=np.asarray([r[:4] for r in rows])
     groups=[r[-1] for r in rows]
     x,y,axis,values=data.T
@@ -1318,31 +1831,48 @@ def _lambert_frame_fit(detected,pairs,initial,projection,threshold):
                 break
         return c,residual(c)
 
-    coeff,train=fit(np.ones(len(data),dtype=bool),seed)
+    coeff,_=fit(np.ones(len(data),dtype=bool),seed)
     matrix=coeff.reshape(3,2)[1:]
     if np.linalg.det(matrix)>=0 or np.linalg.cond(matrix)>12:
         return None
+    def check_distances(pred,mask):
+        indices=np.flatnonzero(mask)
+        local={i:j for j,i in enumerate(indices)}
+        scalar=np.abs((pred[np.arange(len(indices)),chosen[indices]]-values[indices])*weights[indices])
+        combined=[]
+        suppressed=set()
+        for lon_index,lat_index in full_pairs:
+            if lon_index in local and lat_index in local:
+                lon_slot,lat_slot=local[lon_index],local[lat_index]
+                suppressed.update((lon_slot,lat_slot))
+                combined.append(float(_geo_error(pred[lon_slot:lon_slot+1],
+                    np.array([[values[lon_index],values[lat_index]]]))[0]))
+        return np.asarray([v for i,v in enumerate(scalar) if i not in suppressed]+combined)
+
     checks=[]
     worst=(0.,None)
-    for line in dict.fromkeys(groups):
-        outside=np.asarray([near==line for near in groups])
+    for line in dict.fromkeys(group for memberships in groups for group in memberships):
+        outside=np.asarray([line in memberships for memberships in groups])
         trial,_=fit(~outside,coeff)
         xy=unproject(design[outside]@trial.reshape(3,2))
-        err=np.abs((xy[np.arange(sum(outside)),chosen[outside]]-values[outside])*weights[outside])
+        err=check_distances(xy,outside)
         checks.extend(err)
         peak=float(np.max(err))
         if peak>worst[0]:
             worst=(peak,line)
-    maximum=float(max(worst[0],np.max(np.abs(train))))
-    if maximum>threshold:
+    all_rows=np.ones(len(data),dtype=bool)
+    training=check_distances(unproject(design@coeff.reshape(3,2)),all_rows)
+    if not np.isfinite(checks).all() or not np.isfinite(training).all():
         return None
+    maximum=float(max(worst[0],np.max(training)))
     # Export points generated by the vetted affine model; they are not observations.
     px,py=np.meshgrid([0.,width/2,width],[0.,height/2,height])
     px,py=px.ravel(),py.ravel()
     sample=_basis(2*px/width-1,2*py/height-1,1)
     native=unproject(sample@coeff.reshape(3,2))
     return {"degree":1,"model":"Афінна у проєкції Ламберта","reference_source":"frame_ticks",
-            "frame_ticks":frame_ticks,"manual_crossings":(len(rows)-frame_ticks)//2,
+            "frame_ticks":frame_ticks,"uses_drawn_lines":has_drawn,"manual_crossings":explicit_count,
+            "manual_controls":len(manual_controls),"high_residual":maximum>threshold,
             "rmse_m":float(np.sqrt(np.mean(np.square(checks)))),
             "max_error_m":maximum,"worst_line":worst[1],"points":list(zip(px,py,*native.T)),
             "threshold_m":threshold,"measured_count":len(rows)}
@@ -1393,11 +1923,29 @@ def manual_review(detected,crs):
             "measured_count":len(points)}
 
 
-def analyze_review(detected,pairs,crs=4326):
+def analyze_review(detected,pairs,crs=4326,*,allow_high_residual=False):
     import numpy as np
     controls=detected.get("control_points",())
-    if detected.get("manual_only") or (controls and min(map(len,pairs.values()))<3):
+    if detected.get("manual_only"):
         return manual_review(detected,crs)
+    omitted=detected.get("excluded_crossings",set())
+    overrides={k:v for k,v in detected.get("grid_point_values",{}).items() if k not in omitted}
+    native=detected.get("coordinate_mode")=="metres"
+    if (controls or overrides) and min(map(len,pairs.values()))<3:
+        srs=metric_grid_reference(crs) if native and overrides else spatial_reference(crs)
+        point_crs=crs if native or not srs.IsProjected() else srs.CloneGeogCS().ExportToWkt()
+        edits=detected.get("manual_points",{})
+        measured=detected.get("measured_points",{})
+        geometry,_=adjusted_grid(detected,detected["pairs"])
+        additional=[]
+        for k,values in overrides.items():
+            e,n=(values.get(i,pairs[a].get(k[i])) for i,a in enumerate(("x","y")))
+            if e is not None and n is not None:
+                point=edits.get(k,measured.get(k))
+                if point is None:
+                    point=cross_grid(geometry,*k)
+                additional.append((*point,e,n,point_crs))
+        return manual_review({**detected,"control_points":[*controls,*additional]},crs)
     width,height=detected["width"],detected["height"]
     geometry,moved=adjusted_grid(detected,pairs)
     has_edits=any(moved.values())
@@ -1417,12 +1965,12 @@ def analyze_review(detected,pairs,crs=4326):
     manual=detected.get("manual_points",{})
     measured=detected.get("measured_points",{})
     valid_measured={k:v for k,v in {**measured,**manual}.items()
-                    if k[0] in pairs["x"] and k[1] in pairs["y"]}
+                    if k not in omitted and k[0] in pairs["x"] and k[1] in pairs["y"]}
     if len(valid_measured)>=16 and min(len({p[a] for p in valid_measured}) for a in (0,1))>=4:
         active=valid_measured
     else:
         active={(px,py):cross_grid(geometry,px,py) for px in pairs["x"] for py in pairs["y"]}
-        active.update({k:v for k,v in manual.items() if k in active})
+        active.update(valid_measured)
     # Resample only the changed lines; manual interior points take precedence
     # over projected grid crossings. Untouched lines retain existing samples.
     if has_edits:
@@ -1431,9 +1979,23 @@ def analyze_review(detected,pairs,crs=4326):
             for py in pairs["y"]:
                 if px in moved["x"] or py in moved["y"]:
                     active[px,py]=manual.get((px,py),cross_grid(geometry,px,py))
+    active={k:v for k,v in active.items() if k not in omitted}
+    # A corrected point remains active even when dense measured sampling
+    # would otherwise leave it out. Preserve the rest of its grid lines.
+    for (px,py),values in overrides.items():
+        if ((px in pairs["x"] or 0 in values) and (py in pairs["y"] or 1 in values)
+                and (px,py) not in active):
+            g=geometry if px in (geometry or {}).get("x",{}) and py in (geometry or {}).get("y",{}) else detected.get("geometry")
+            active[px,py]=manual.get((px,py),measured.get((px,py),cross_grid(g,px,py)))
     groups=list(active)
-    degrees=(1,2) if min(len({p[a] for p in groups}) for a in (0,1))>=4 else (1,)
-    points=[(x,y,pairs["x"][px],pairs["y"][py]) for (px,py),(x,y) in active.items()]
+    axes=tuple(len({p[a] for p in groups}) for a in (0,1))
+    if min(axes)<3:
+        raise InsufficientGrid("Потрібно щонайменше по 3 довготи й широти.")
+    degrees=(1,2) if min(axes)>=4 else (1,)
+    points=[(x,y,overrides.get((px,py),{}).get(0,pairs["x"].get(px)),
+                   overrides.get((px,py),{}).get(1,pairs["y"].get(py)))
+            for (px,py),(x,y) in active.items()]
+    manual_rows=[]
     if controls:
         target=srs.CloneGeogCS() if projection and not native else srs
         manual_rows=manual_coordinates(controls,target)
@@ -1469,26 +2031,37 @@ def analyze_review(detected,pairs,crs=4326):
         except (ValueError,np.linalg.LinAlgError):
             continue
     good={d:r for d,r in evaluated.items() if r["max_error_m"]<=threshold}
-    if not good:
-        if not controls and not native and crs==LAMBERT_31 and projection:
-            try:
-                frame_fit=_lambert_frame_fit(detected,pairs,arr,projection,threshold)
-            except (ValueError,np.linalg.LinAlgError):
-                frame_fit=None
-            if frame_fit is not None:
+    prefer_frame=bool(detected.get("paired_edge_offsets") and
+                      (controls or overrides or omitted or manual or has_edits))
+    if (prefer_frame or not good) and not native and crs==LAMBERT_31 and projection:
+        try:
+            frame_fit=_lambert_frame_fit(detected,pairs,arr,projection,threshold,
+                                         manual_controls=manual_rows,active=active)
+        except (ValueError,np.linalg.LinAlgError):
+            frame_fit=None
+        if frame_fit is not None:
+            if not frame_fit["high_residual"] or allow_high_residual:
                 return frame_fit
+            # A failed check against observed ticks and manual points must
+            # not be hidden by a model fitted to calculated intersections.
+            good={}
+            evaluated={1:frame_fit}
+    if not good:
         best=min(evaluated.values(),key=lambda r:r["max_error_m"],default=None)
-        detail=(f" Найменша максимальна нев’язка: {best['max_error_m']:.0f} м (допуск: {threshold:.0f} м)."
-                if best is not None else "")
-        raise ModelMismatch("Жодна модель не пройшла перевірку на відкладених лініях."+detail+
-                            " Перевірте підписи й положення перетинів.",
-                            best["worst_line"] if best is not None else None,
-                            best_m=best["max_error_m"] if best is not None else None,
-                            limit_m=threshold)
-    chosen=good.get(1)
-    curved=good.get(2)
-    if curved and (chosen is None or chosen["rmse_m"]-curved["rmse_m"]>max(15,.25*chosen["rmse_m"])):
-        chosen=curved
+        if best is None or not allow_high_residual:
+            detail=(f" Найменша максимальна нев’язка: {best['max_error_m']:.0f} м (допуск: {threshold:.0f} м)."
+                    if best is not None else "")
+            raise ModelMismatch("Жодна модель не пройшла перевірку на відкладених лініях."+detail+
+                                " Перевірте підписи й положення перетинів.",
+                                best["worst_line"] if best is not None else None,
+                                best_m=best["max_error_m"] if best is not None else None,
+                                limit_m=threshold)
+        chosen={**best,"high_residual":True}
+    else:
+        chosen=good.get(1)
+        curved=good.get(2)
+        if curved and (chosen is None or chosen["rmse_m"]-curved["rmse_m"]>max(15,.25*chosen["rmse_m"])):
+            chosen=curved
     model="Афінна" if chosen["degree"]==1 else "Поліном 2-го порядку"
     if projection:
         model+=" у проєкції Ламберта" if crs==LAMBERT_31 else " у вибраній проєкції"
@@ -1497,21 +2070,27 @@ def analyze_review(detected,pairs,crs=4326):
         # The full-resolution exporter accepts decimal degrees in the selected
         # CRS's base datum and projects them once when fitting the GeoTIFF.
         points=list(zip(arr[:,0],arr[:,1],*geographic.T))
-    return {**chosen,"model":model,"reference_source":"grid_crossings",
+    source="opposite_edge_labels" if detected.get("mode")==EDGE_LABEL_MODE else "grid_crossings"
+    return {**chosen,"model":model,"reference_source":source,
             "points":points,"threshold_m":threshold,"measured_count":len(valid_measured),
             "manual_controls":len(controls)}
 
 
 def reference_description(report):
+    if report.get("reference_source")=="opposite_edge_labels":
+        return "Розрахункові перетини за підписами протилежних країв"
     if report.get("reference_source")=="manual_controls":
         return "Ручні контрольні точки"
-    if report.get("manual_controls"):
-        return "Перетини сітки й ручні контрольні точки"
     if report.get("reference_source")=="frame_ticks":
-        detail="Координатні поділки на рамці карти"
+        detail=("Спостереження на лініях сітки" if report.get("uses_drawn_lines")
+                else "Координатні поділки на рамці карти")
+        if report.get("manual_controls"):
+            detail+=" і ручні контрольні точки"
         if report.get("manual_crossings"):
             detail+=" і контрольні перетини, скориговані вручну"
         return detail
+    if report.get("manual_controls"):
+        return "Перетини сітки й ручні контрольні точки"
     return "Перетини ліній координатної сітки"
 
 
@@ -1810,7 +2389,8 @@ VECTOR_STAGE="Аналіз векторної сітки…"
 RASTER_STAGE="Пошук сітки на зображенні…"
 
 
-def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternative=False,mgrs_context=None):
+def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternative=False,mgrs_context=None,
+                allow_ocr=True):
     from . import pdf_backend as fitz
     stage=progress or (lambda _:None)
     stage("Відкриття сторінки PDF…")
@@ -1858,13 +2438,15 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
             candidates.append(base)
         stage("Пошук підписів координат…")
         records=[] if alternative and not mgrs_context else list(word_records(page,frame))
-        all_labels=list(label_boxes(records))
+        captions=[]
+        all_labels=list(label_boxes(records,captions=captions))
         inner_labels=list(label_boxes(records,interior=True))
-        metric_edge=list(label_boxes(records,projected=True))
+        metric_edge=list(label_boxes(records,projected=True,captions=captions))
         metric_inner=[] if alternative and not mgrs_context else list(label_boxes(word_records(page),interior=True,projected=True))
         metric_edge.extend(metric_inner)
         short=list(label_boxes(records,special="short"))
-        context_labels=map_mgrs_context(page.get_text("text"))
+        page_text=page.get_text("text")
+        context_labels=map_mgrs_context(page_text)
         if mgrs_context:
             mgrs_square(mgrs_context)
             context_labels.add("".join(mgrs_context.upper().split()).lstrip("0"))
@@ -1891,7 +2473,16 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
             return projected_readings(metric_edge,metric_inner,candidates,long_lines,frame,w,h,
                                       short=short,mgrs=mgrs_labels,contexts=context_labels)
         metric=metric_readings() if readable<3 or mgrs_context else None
-        if (alternative and not mgrs_context) or ((readable<3 or mgrs_context) and metric is None):
+        pretrace=(traced_grid(page,frame,all_labels,segments,vector_only=True)
+                  if segments and all_labels and readable<3 and not mgrs_context else None)
+        # Readable embedded text on both traced families needs no second OCR
+        # pass merely because the ordinary axis-aligned detector missed them.
+        traced_text=bool(pretrace and (consistent_geometry(pretrace[1],pretrace[2],w,h)
+                                       or sparse_traced_preview(*pretrace[:3])))
+        text_pairs=(opposite_label_geometry(all_labels,frame,w,h)
+                    if readable<3 and not traced_text and not mgrs_context and metric is None else None)
+        if allow_ocr and ((alternative and not mgrs_context) or (
+                (readable<3 or mgrs_context) and metric is None and not traced_text and not text_pairs)):
             try:
                 stage("OCR підписів на краях…")
                 overview=min(4.,2600/max(w,h))
@@ -1919,9 +2510,9 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
                 for requested,outside,turns in alternate if alternative else standard:
                     optical_records=list(ocr_words(page,frame,exe=engine,requested=requested,
                         outside=outside,deadline=deadline,issues=issues,turns=turns,languages=languages))
-                    labels=list(label_boxes(optical_records))
+                    labels=list(label_boxes(optical_records,captions=captions))
                     all_labels.extend(labels)
-                    metric_edge.extend(label_boxes(optical_records,projected=True))
+                    metric_edge.extend(label_boxes(optical_records,projected=True,captions=captions))
                     metric_inner.extend(label_boxes(optical_records,interior=True,projected=True))
                     short.extend(label_boxes(optical_records,special="short"))
                     mgrs_labels.extend(label_boxes(optical_records,special="mgrs"))
@@ -1954,6 +2545,11 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
         duplicates=any(duplicated_labels(v) for v in (*choices.values(),*unsigned.values()))
         mixed_count=sum(len(v) for v in (*choices.values(),*unsigned.values()))
         geometry=None
+        paired_edge_offsets=None
+        def paired_offsets(lines):
+            l,t,r,b=frame
+            return {axis:{key:(m*near+k,m*far+k) for key,(m,k) in lines[axis].items()}
+                    for axis,near,far in (("x",t,b),("y",l,r))}
         filtered=filter_alignment(choices,unsigned)
         anchors={"x":{},"y":{}}
         if (duplicates or min(len(set(choices[a])|set(unsigned[a])) for a in choices)<3) and all_labels:
@@ -1961,14 +2557,21 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
             separated=selected_banks(banks)
             differing=distinct_anchor_offsets(banks)
             paired=paired_geometry(banks,frame,w,h)
-            traced=None if paired else traced_grid(page,frame,all_labels,segments)
+            traced=(None if paired else pretrace if pretrace and traced_text
+                    else traced_grid(page,frame,all_labels,segments))
             if paired:
                 geometry,choices,unsigned=paired
+                paired_edge_offsets=paired_offsets(geometry)
+                geometry,_=refine_paired_strokes(page,frame,geometry)
                 mode+="; зіставлено протилежні краї"
-            elif traced and consistent_geometry(traced[1],traced[2],w,h):
+            elif traced and (consistent_geometry(traced[1],traced[2],w,h) or
+                             (not differing and sparse_traced_preview(*traced[:3]))):
                 geometry,choices,unsigned,removed=traced
                 filtered=max(filtered,removed)
                 mode+="; перетини простежених ліній"
+                if sparse_traced_preview(*traced[:3]):
+                    warning=("Часткова сітка: точки показано для перевірки. "
+                             "Для експорту доповніть сітку або використайте ручні точки. "+warning).strip()
             elif differing:
                 # A top/right pair alone is not a reliable calibration for a skewed map.
                 choices={"x":{},"y":{}}
@@ -1990,7 +2593,7 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
                      for axis in ("x","y")}
             if mgrs_context and metric is None:
                 metric=metric_readings()
-            if any(missing.values()) and ((alternative and not mgrs_context) or metric is None):
+            if allow_ocr and any(missing.values()) and ((alternative and not mgrs_context) or metric is None):
                 stage("OCR підписів усередині карти…")
                 try:
                     inner_issues=[]
@@ -2026,26 +2629,86 @@ def detect_grid(pdf,*,read_legend=True,progress=None,raster_only=False,alternati
             warning=(f"Відхилено підписів або дублікатів OCR: {filtered}. "+warning).strip()
         for axis,labels in unsigned.items():
             choices[axis].update({p:[] for p in labels if p not in choices[axis]})
+        likely_only=False
+        paired_strokes=None
+        if (geometry is None and coordinate_mode=="degrees" and not mgrs_context
+                and min(map(len,choices.values()))<3):
+            inferred=text_pairs or opposite_label_geometry(all_labels,frame,w,h)
+            if inferred:
+                geometry,choices,unsigned=inferred
+                paired_edge_offsets=paired_offsets(geometry)
+                for axis,positions in unsigned.items():
+                    for pos in positions:
+                        choices[axis].setdefault(pos,[])
+                anchors={"x":{},"y":{}}
+                mode=EDGE_LABEL_MODE
+                likely_only=True
+                stage("Зіставлення перетинів сітки…")
+                geometry,paired_strokes=refine_paired_strokes(page,frame,geometry)
+                warning=("Лінії відновлено за однаковими підписами з протилежних країв. "
+                         +("Непідтверджені перетини залишено розрахунковими. "
+                           if any(paired_strokes.values())
+                           else "Перетини розрахункові, а не виміряні. ")+warning).strip()
+        if (geometry is None and coordinate_mode=="degrees"
+                and min(map(len,choices.values()))<3):
+            stage("Пошук ймовірних ліній сітки…")
+            likely=fill_probable_grid(unlabelled_grid_geometry(page,frame),
+                                    choices,unsigned,anchors,all_labels,frame)
+            if likely is not None:
+                choices,geometry,anchors=likely
+                likely_only=True
+                if alternative and allow_ocr:
+                    stage("Зчитування підписів біля знайдених ліній…")
+                    try:
+                        extra=read_probable_edge_labels(page,frame,geometry,choices,unsigned,anchors,issues,captions=captions)
+                        if extra:
+                            warning=(f"Додатково зчитано крайових підписів: {extra}. "+warning).strip()
+                    except (ValueError,RuntimeError,OSError):
+                        warning=("Додаткове зчитування крайових підписів недоступне. "+warning).strip()
+                warning=("Не всі підписи зчитано. Показано ймовірні перетини. "
+                         "Заповніть пропуски або додайте ручні точки. "+warning).strip()
         if not any(choices.values()):
             if all_labels or inner_labels:
                 warning=("Не вдалося зіставити підписи з поділками сітки. "
                          +warning).strip()
             else:
                 warning=("Не знайдено узгоджених підписів координатної сітки. "+warning).strip()
-        if not fitz.NATIVE:
+        if not fitz.NATIVE and geometry is None:
             for axis, positions in zip(("x","y"), candidates):
                 if len(choices[axis]) < 3:
                     for pos in positions:
                         choices[axis].setdefault(pos, [])
             warning += " Режим GDAL: перевірте координати OCR і CRS."
         stage("Зіставлення перетинів сітки…")
-        measured=locate_crossings(page,geometry,choices,frame)
+        if paired_strokes is not None:
+            confirmed={a:{k:choices[a][k] for k in keys} for a,keys in paired_strokes.items()}
+            measured=locate_crossings(page,geometry,confirmed,frame) if all(confirmed.values()) else {}
+        else:
+            measured={} if likely_only else locate_crossings(page,geometry,choices,frame)
         if read_legend:
             stage("Визначення CRS за написами карти…")
         legend=detect_legend_reference(page,frame) if read_legend else (None,"не визначено","")
         legend=merge_mgrs_reference(legend,mgrs_epsg)
     anchors=review_anchors(anchors,choices,unsigned,geometry,all_labels,frame)
+    if alternative and not mgrs_context and page_text.strip():
+        def quality(values,unmarked):
+            return tuple(sum(len(set(options or unmarked[a].get(p,())))==1
+                             for p,options in values[a].items()) for a in ("x","y"))
+
+        previous=quality(choices,unsigned)
+        if min(previous)<3:
+            stage("Перевірка текстового шару PDF…")
+            try:
+                native=detect_grid(pdf,read_legend=read_legend,allow_ocr=False)
+            except (RuntimeError,OSError,ValueError):
+                native=None
+            if native is not None:
+                restored=quality(native["pairs"],native["unsigned"])
+                if all(a>=b for a,b in zip(restored,previous)) and restored!=previous:
+                    return native
     return {"pairs":choices,"geometry":geometry,"measured_points":measured,"frame":frame,"anchors":anchors,"unsigned":unsigned,"mode":mode,"width":w,"height":h,"warning":warning,"legend_crs":legend,
+            "edge_captions":grid_edge_captions(choices,unsigned,geometry,frame,captions,coordinate_mode=="metres"),
+            **({"paired_edge_offsets":paired_edge_offsets} if paired_edge_offsets else {}),
             **({"coordinate_mode":coordinate_mode} if coordinate_mode=="metres" else {}),
             **({"mgrs_epsg":mgrs_epsg} if mgrs_epsg is not None else {})}
 
@@ -2074,14 +2737,8 @@ class GridReadingCancelled(InterruptedError):
     pass
 
 
-def _log_legend_failure(reason):
-    message=f"Optional CRS detection failed ({reason}). Grid coordinates were retained."
-    try:
-        from qgis.core import QgsMessageLog, Qgis
-    except ImportError:
-        logging.getLogger(__name__).warning("%s",message)
-    else:
-        QgsMessageLog.logMessage(message,"MyGeoPDF",Qgis.MessageLevel.Warning)
+class GridWorkerError(ValueError):
+    pass
 
 
 def _grid_worker(pdf,folder,raster_only=False,*,alternative=False,mgrs_context=None):
@@ -2192,7 +2849,7 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                 if (root/"final.json").is_file():
                     return read_result(root/"final.json",grid=True)
                 if (root/"error.json").is_file():
-                    raise ValueError(read_result(root/"error.json"))
+                    raise GridWorkerError(read_result(root/"error.json"))
                 if grid_ready is None and (root/"grid.json").is_file():
                     grid_ready=time.monotonic()
                 current=time.monotonic()
@@ -2201,8 +2858,10 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
                     # The worker may have finished since the initial final-file check.
                     if (root/"final.json").is_file():
                         return read_result(root/"final.json",grid=True)
-                    _log_legend_failure(read_result(legend_error) if legend_error.is_file()
-                                        else "timed out or ended without a result")
+                    log_error("Optional CRS detection failed in the worker; grid retained"
+                              if legend_error.is_file() else
+                              "Optional CRS detection timed out or ended without a result; grid retained",
+                              warning=True)
                     data=read_result(root/"grid.json",grid=True)
                     data["legend_crs"]=(None,"потрібно підтвердити","")
                     data["warning"]=(data.get("warning","")+" CRS не підтверджено. Виберіть його вручну.").strip()
@@ -2219,8 +2878,9 @@ def read_grid_process(pdf,cancel,progress,*,grid_timeout=165,legend_timeout=30,
             _stop_worker(process)
 
 
-def export_reviewed(pdf,output,detected,pairs,epsg=4326,*,crop_box=None,legend_box=None,legend_boxes=()):
-    analysis=analyze_review(detected,pairs,epsg)
+def export_reviewed(pdf,output,detected,pairs,epsg=4326,*,crop_box=None,legend_box=None,legend_boxes=(),
+                    allow_high_residual=False):
+    analysis=analyze_review(detected,pairs,epsg,allow_high_residual=allow_high_residual)
     full=export_full_tiff(pdf,output,analysis["points"],epsg,
                          gcp_order=2 if analysis["degree"]==2 else None,crop_box=crop_box,
                          legend_box=legend_box,legend_boxes=legend_boxes)
@@ -2228,6 +2888,7 @@ def export_reviewed(pdf,output,detected,pairs,epsg=4326,*,crop_box=None,legend_b
             "model":analysis["model"],"rmse_m":analysis["rmse_m"],"max_error_m":analysis["max_error_m"],
             "reference_description":reference_description(analysis),
             "has_holdout":analysis.get("has_holdout",True),
+            "high_residual":analysis.get("high_residual",False),"threshold_m":analysis.get("threshold_m"),
             "epsg":epsg if isinstance(epsg,int) else None,
             "crs_label":crs_label(epsg),"render_dpi":full["dpi"],"width_px":full["width"],"height_px":full["height"]}
 

@@ -142,7 +142,7 @@ def enable_qpip(parent, translate):
 def setup(parent, translate):
     """Show an opt-in dialog; never silently install plugins or packages."""
     from qgis.PyQt.QtWidgets import QMessageBox
-    from qgis.core import Qgis, QgsMessageLog
+    from .diagnostics import log_error
 
     missing = missing_packages()
     if not missing:
@@ -167,6 +167,7 @@ def setup(parent, translate):
         ocr_runtime.cache_clear()
         remaining = missing_packages()
         if remaining:
+            log_error("PDF or OCR dependencies are still missing after setup", warning=True)
             QMessageBox.warning(parent, "MyGeoPDF",
                 "Setup did not finish. Still missing or outdated: " + ", ".join(remaining)
                 + ".\n\nMyGeoPDF was not opened. Retry from Plugins → MyGeoPDF → Set up dependencies…")
@@ -175,7 +176,7 @@ def setup(parent, translate):
     except InterruptedError:
         return "pending"
     except Exception as error:
-        QgsMessageLog.logMessage(f"QPIP setup: {error}", "MyGeoPDF", Qgis.MessageLevel.Warning)
+        log_error("QPIP dependency setup failed", error)
         QMessageBox.warning(
             parent, "MyGeoPDF",
             "Dependency setup failed. MyGeoPDF was not opened."
