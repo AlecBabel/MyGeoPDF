@@ -3,29 +3,42 @@ name=MyGeoPDF
 qgisMinimumVersion=4.0.3
 qgisMaximumVersion=4.99
 description=Automatically georeference PDF maps using their coordinate grids and export as GeoTIFF.
-version=0.1.20
+version=0.2.1
 author=Oleksandr Babelnyk
 email=o.babelnyk@ukr.net
 category=Raster
 icon=icons/mygeopdf.svg
 experimental=True
 about=Overview
-    MyGeoPDF georeferences vector and scanned PDF maps from labelled latitude and longitude grids.
+    MyGeoPDF georeferences vector and scanned PDF maps from labelled geographic or projected metric grids.
     
     Features
     • Read PDF text or use local OCR in English, Ukrainian, French, German, Italian, and Polish.
     • Detect the coordinate reference system (CRS) from readable map annotations, and review or correct the result.
-    • Edit control points, crop to the map frame, and mask selected legend areas without editing the PDF.
+    • Add, move or edit manual control points, crop to the map frame, and mask selected legend areas without editing the PDF.
     • Export GeoTIFF and add the saved raster directly to the QGIS project.
     
     Requirements
     QGIS 4.0.3 or later in the 4.x series. On launch, MyGeoPDF checks PyMuPDF and tesserocr. If either is missing or outdated, it offers setup through QPIP. Installation requires internet access and confirmation; recognition itself runs locally.
     
     Limits
-    Automatic grid reading requires geographic coordinates in degrees; metre-only grids are not supported. If the CRS is ambiguous, select it manually. Reported RMSE measures grid fit, not absolute positional accuracy.
+    Use geographic labels in degrees, projected coordinates in metres, or WGS 84 MGRS in a single UTM zone. Abbreviated ticks require a known MGRS square or enough full coordinate labels. Metric grids require a projected CRS with metre units. Select the CRS manually if the legend is ambiguous. Reported RMSE measures grid fit, not absolute positional accuracy.
     
     Development
     MyGeoPDF was developed with the assistance of AI tools.
 repository=https://github.com/AlecBabel/MyGeoPDF
 homepage=https://github.com/AlecBabel/MyGeoPDF#readme
 tracker=https://github.com/AlecBabel/MyGeoPDF/issues
+changelog=0.2.1: Use full-width add buttons and show guidance in place of the empty coordinate-grid table when no grid is detected.
+    0.1.33: Combine Lambert edge observations and manual points, use map-grid coordinates for manual input, move add actions below their tables, and require confirmation to export above tolerance.
+    0.1.32: Add grid lines manually from the review table and validate reconstructed Lambert grids against observed edge marks.
+    0.1.31: Keep grid labels visible when zooming or panning and report validation residuals by grid-line coordinate instead of table-row number.
+    0.1.30: Resize legend mask boundaries, keep grid labels at their map-edge exits, and edit or exclude individual automatic control points.
+    0.1.29: Number grid and manual control points in one sequence and show editing actions only for the selected manual point.
+    0.1.28: Use grid captions and probable coordinate values instead of ordinal numbers on edge markers.
+    0.1.27: Show coordinate-grid marks and read labels on opposing edges, add a go-to-layer action after GeoTIFF export, and clarify the Lambert CRS label.
+    0.1.26: Match grid labels on opposite edges, trace nearby lines, retain tiny vector labels on retry, and edit manual coordinates in a balanced review layout.
+    0.1.25: Enter WGS 84 degrees for Lambert map control points, keep map navigation active during point entry, and retry OCR on isolated grid-edge labels.
+    0.1.24: Recover faint tilted grid lines as tentative intersections and fix control-point entry in projected CRSs.
+    0.1.23: Add MGRS to the reference selector and route errors to the QGIS message log. Improve sparse-grid recovery and manual point placement.
+    Move the MGRS square control into the CRS panel, unify reading and retry, show sparse slanted-grid intersections, and add scrollable control-point tables.

@@ -7,14 +7,16 @@ from . import pdf_backend as fitz
 from qgis.PyQt.QtCore import QElapsedTimer, QEventLoop, QRect, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices, QImage, QPixmap
 from qgis.PyQt.QtWidgets import (QAbstractScrollArea,QApplication,QButtonGroup,QDialog,QFileDialog,QFrame,
-                             QGraphicsScene,QGridLayout,QHBoxLayout,QMainWindow,QMessageBox,
+                             QGraphicsScene,QGridLayout,QHBoxLayout,QInputDialog,QMainWindow,QMessageBox,
                              QRubberBand,QScrollArea,QStackedWidget,QVBoxLayout)
 
-from .auto_grid import GridReadingCancelled,read_grid_process,export_reviewed,error_description
+from .auto_grid import GridReadingCancelled,error_description,export_reviewed,read_grid_process
+from .diagnostics import log_error
 from .crs_choices import remember_crs
 from .georef_export import original_map_scale,render_page
 from .grid_review import GridReview
-from .ui_style import map_tool_icon,role,style_window
+from .grid_refs import mgrs_square,mgrs_zone_for_crs
+from .ui_style import result_state,map_tool_icon,role,style_window
 from .language import (LANGUAGES,Captions,QGraphicsView,QLabel,QProgressBar,QPushButton,QStatusBar,
                        QToolButton,QWidget,change_language,load_language,refresh_language,tr)
 
@@ -206,7 +208,7 @@ class ExportResultDialog(Captions,QDialog):
         self.output=Path(output).absolute()
         self.source_directory=source_directory
         self.next_pdf=""
-        self._added=False
+        self._added_layer_id=None
         self.setWindowTitle("GeoTIFF збережено")
         self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint,True)
         self.setObjectName("myGeoExportResult")
@@ -236,6 +238,11 @@ class ExportResultDialog(Captions,QDialog):
               f"Опорні спостереження: {info['reference_description'].lower()}\n"
               f"Середньоквадратична нев’язка (RMSE): {error_description(info['rmse_m'])}\n"
               f"Максимальна нев’язка: {error_description(info['max_error_m'])}",selectable=True)
+        if info.get("high_residual"):
+            notice=label(f"Експортовано з перевищенням допуску. Допуск: {error_description(info['threshold_m'])}.")
+            result_state(notice,"warning")
+        if not info.get("has_holdout",True):
+            label("Три точки визначають афінну модель, але не дають незалежної перевірки.","muted")
         self.open_feedback=label("")
         self.open_feedback.hide()
         self.qgis_feedback=label("")
@@ -271,6 +278,12 @@ class ExportResultDialog(Captions,QDialog):
         self.add_layer_btn.setAutoDefault(False)
         self.add_layer_btn.clicked.connect(self.add_saved_layer)
         primary_actions.addWidget(self.add_layer_btn)
+        self.go_layer_btn=role(QPushButton("Перейти до шару в QGIS",self),"primary")
+        self.go_layer_btn.setAutoDefault(False)
+        self.go_layer_btn.setToolTip("Вибрати шар у проєкті та наблизити карту до нього.")
+        self.go_layer_btn.clicked.connect(self.go_to_saved_layer)
+        self.go_layer_btn.hide()
+        primary_actions.addWidget(self.go_layer_btn)
         layout.addLayout(primary_actions)
         style_window(self)
         screen=self.screen()
@@ -290,12 +303,13 @@ class ExportResultDialog(Captions,QDialog):
         if exists and QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
             self.open_feedback.hide()
             return
+        log_error("Output folder could not be opened" if folder else "Exported GeoTIFF could not be opened", warning=True)
         self.open_feedback.setText("Не вдалося відкрити папку." if folder else
                                    "Не вдалося відкрити GeoTIFF. Скористайтеся кнопкою «Відкрити папку».")
         self.open_feedback.show()
 
     def add_saved_layer(self):
-        if self._added or not self.add_layer_btn.isEnabled():
+        if self._added_layer_id is not None or not self.add_layer_btn.isEnabled():
             return
         self.add_layer_btn.setEnabled(False)
         message=""
@@ -305,20 +319,63 @@ class ExportResultDialog(Captions,QDialog):
                 message="GeoTIFF не знайдено за вказаним шляхом."
             else:
                 layer=QgsRasterLayer(str(self.output),self.output.stem)
-                self._added=layer.isValid() and QgsProject.instance().addMapLayer(layer) is not None
-                if not self._added:
+                added=QgsProject.instance().addMapLayer(layer) if layer.isValid() else None
+                self._added_layer_id=added.id() if added is not None else None
+                if self._added_layer_id is None:
                     message="QGIS не зміг додати шар."
-        except (OSError,RuntimeError):
+            if self._added_layer_id is None:
+                log_error("Exported GeoTIFF is missing or was rejected by QGIS", warning=True)
+        except (OSError,RuntimeError) as error:
+            log_error("Adding the GeoTIFF layer to QGIS failed", error)
             message="QGIS не зміг додати шар."
-        if self._added:
+        if self._added_layer_id is not None:
             message="Шар додано до поточного проєкту QGIS."
             self.setWindowTitle("GeoTIFF додано до проєкту QGIS")
-            self.add_layer_btn.setText("Додано до QGIS")
+            self.add_layer_btn.hide()
+            self.go_layer_btn.show()
             self.layer_added.emit(str(self.output))
         else:
             self.add_layer_btn.setEnabled(True)
         self.qgis_feedback.setText(message)
         self.qgis_feedback.show()
+
+    def go_to_saved_layer(self):
+        if self._added_layer_id is None:
+            return
+        from qgis.core import QgsProject
+        layer=QgsProject.instance().mapLayer(self._added_layer_id)
+        if layer is None:
+            self._added_layer_id=None
+            self.go_layer_btn.hide()
+            self.add_layer_btn.setEnabled(True)
+            self.add_layer_btn.show()
+            self.setWindowTitle("GeoTIFF збережено")
+            self.qgis_feedback.setText("Доданий шар уже відсутній у поточному проєкті QGIS.")
+            self.qgis_feedback.show()
+            return
+        plugin_window=self.parentWidget()
+        iface=plugin_window.iface
+        try:
+            if not iface.setActiveLayer(layer):
+                raise RuntimeError("QGIS did not select the exported layer")
+            iface.zoomToActiveLayer()
+        except RuntimeError as error:
+            log_error("Could not navigate to the exported QGIS layer",error,warning=True)
+            self.qgis_feedback.setText("Не вдалося перейти до шару в QGIS.")
+            self.qgis_feedback.show()
+            return
+
+        # End the modal result dialog before revealing the project window.
+        self.accept()
+        plugin_window.hide()
+        project_window=iface.mainWindow()
+
+        def focus_project():
+            project_window.raise_()
+            project_window.activateWindow()
+            iface.mapCanvas().setFocus(Qt.FocusReason.OtherFocusReason)
+
+        QTimer.singleShot(0,focus_project)
 
 
 class MainWindow(Captions,QMainWindow):
@@ -331,7 +388,7 @@ class MainWindow(Captions,QMainWindow):
         self.setWindowTitle("MyGeoPDF • Автоприв’язка")
         self.resize(1200,850)
         self.pdf_path=None
-        self._last_grid_review=None
+        self._grid_attempted=False
         self.review=None
         self._parked_review=None
         self._active=False
@@ -354,12 +411,11 @@ class MainWindow(Captions,QMainWindow):
         self.auto_grid_btn=role(QPushButton("Зчитати координати",strip),"primary")
         self.auto_grid_btn.setObjectName("myGeoReadGrid")
         self.auto_grid_btn.setToolTip("Зчитати підписи координат і відкрити перевірку")
-        self.auto_grid_btn.clicked.connect(self.open_review_or_read)
+        self.auto_grid_btn.clicked.connect(self.read_or_reread)
         self.auto_grid_btn.setEnabled(False)
-        self.reread_btn=QPushButton("Зчитати заново",strip)
-        self.reread_btn.setToolTip("Повторити зчитування. У разі скасування правки збережуться.")
-        self.reread_btn.clicked.connect(self.export_auto_grid)
-        self.reread_btn.hide()
+        self.manual_btn=QPushButton("Ручні точки",strip)
+        self.manual_btn.clicked.connect(self.open_manual_review)
+        self.manual_btn.hide()
         for button in (self.open_btn,self.auto_grid_btn):
             button.setMinimumHeight(44)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -367,7 +423,7 @@ class MainWindow(Captions,QMainWindow):
         self.auto_grid_btn.setMinimumWidth(188)
         commands.addWidget(self.open_btn)
         commands.addWidget(self.auto_grid_btn)
-        commands.addWidget(self.reread_btn)
+        commands.addWidget(self.manual_btn)
         commands.addStretch()
         switch=role(QWidget(strip),"toolGroup")
         switch.setAccessibleName("Мова інтерфейсу")
@@ -567,12 +623,14 @@ class MainWindow(Captions,QMainWindow):
                 self.loader_cancel.click()
             event.ignore()
             return
+        if self.review is not None:
+            self.review.end_control_entry()
         super().closeEvent(event)
 
-    def run_task(self,label,operation=None,*,hint="",grid_path=None):
+    def run_task(self,label,operation=None,*,hint="",grid_path=None,alternative=False,mgrs_context=None):
         cancel=Event()
         worker=Task(operation if grid_path is None else
-                    lambda:read_grid_process(grid_path,cancel,worker.stage.emit))
+                    lambda:read_grid_process(grid_path,cancel,worker.stage.emit,alternative=alternative,mgrs_context=mgrs_context))
         worker.stage.connect(self.loader_hint.setText)
         def stop():
             cancel.set()
@@ -589,8 +647,7 @@ class MainWindow(Captions,QMainWindow):
         previous_status=self.statusBar().source_message
         self._active=True
         self.open_btn.setEnabled(False)
-        self.auto_grid_btn.setEnabled(False)
-        self.reread_btn.setEnabled(False)
+        self.update_review_commands()
         self.loader_label.setText(label)
         self.loader_hint.setText(hint)
         self.loader_hint.setVisible(grid_path is not None or bool(hint))
@@ -651,74 +708,144 @@ class MainWindow(Captions,QMainWindow):
                 original=original_map_scale(page)
                 pix,scale=render_page(page,max(2.,original))
                 image=QImage(pix.samples,pix.width,pix.height,pix.stride,QImage.Format.Format_RGB888).copy()
-                return image,scale,original
+                return image,scale,original,page.rect.width,page.rect.height
         try:
-            image,scale,original=self.run_task("Відкриття PDF…",preview)
+            image,scale,original,width,height=self.run_task("Відкриття PDF…",preview)
             if self.review is not None:
                 self.close_review()
             self.discard_parked_review()
             self.pages.setCurrentWidget(self.viewer)
             self.viewer.set_pdf(QPixmap.fromImage(image),scale,original)
             self.pdf_path=str(Path(path).resolve())
+            self._pdf_size=(width,height)
+            self._grid_attempted=False
             self.update_review_commands()
             self.statusBar().showMessage(self.pdf_path)
             return True
         except Exception as error:
+            log_error("PDF preview could not be opened", error)
             QMessageBox.critical(self,system_text("Не вдалося відкрити PDF"),system_text(str(error)))
             return False
 
-    def export_auto_grid(self):
+    def open_manual_review(self):
         if not self.pdf_path or self._active or self.review is not None:
             return
-        path=self.pdf_path
+        if self._parked_review is not None:
+            self.show_review(self._parked_review)
+            return
+        width,height=self._pdf_size
+        detected={"pairs":{"x":{},"y":{}},"width":width,"height":height,
+                  "frame":(0.,0.,width,height),"mode":"Ручні контрольні точки",
+                  "legend_crs":(None,"не визначено",""),"manual_only":True}
+        item=self.viewer.map_item
+        review=GridReview(detected,parent=self.pages,embedded=True,
+                          map_pixmap=item.pixmap(),render_scale=self.viewer.render_scale)
+        review.rejected.connect(self.close_review)
+        review.export_requested.connect(self.export_from_review)
+        review.mgrs_square_requested.connect(self.read_with_mgrs_square)
+        self.pages.addWidget(review)
+        self.show_review(review)
+
+
+    def read_with_mgrs_square(self):
+        if not self.pdf_path or self._active or self.review is None:
+            return
+        epsg=mgrs_zone_for_crs(self.review.epsg.currentData())
+        if epsg is None and not self.review.mgrs_selected():
+            return
+        value,ok=QInputDialog.getText(self,tr("Квадрат MGRS"),
+                 tr("Введіть повну зону й квадрат MGRS зі своєї карти, наприклад 31U DQ."))
+        if not ok:
+            return
         try:
-            detected=self.run_task("Зчитування координат…",grid_path=path,
-                                   hint="Підготовка PDF…")
-            previous=self._last_grid_review
-            saved=previous[1] if previous and previous[0]==path else None
-            if saved is not None and len(previous)>3:
-                detected["manual_points"]={(x,y):pos for (x,y),pos in previous[3].items()
-                                           if x in detected["pairs"]["x"] and y in detected["pairs"]["y"]}
-            if previous and previous[0]==path and len(previous)>4:
-                detected["manual_anchors"]={(a,p):point for (a,p),point in previous[4].items()
-                                             if p in detected["pairs"].get(a,{})}
+            square_epsg=mgrs_square(value)[0]
+            if epsg is not None and square_epsg!=epsg:
+                QMessageBox.warning(self,tr("Квадрат MGRS"),
+                                    tr("Квадрат MGRS не відповідає зоні або півкулі вибраної CRS."))
+                return
+        except (ValueError,RuntimeError) as error:
+            QMessageBox.warning(self,tr("Квадрат MGRS"),system_text(str(error)))
+            return
+        self.export_auto_grid(alternative=True,mgrs_context=value)
+
+    def export_auto_grid(self,*,alternative=False,mgrs_context=None):
+        if not self.pdf_path or self._active:
+            return
+        path=self.pdf_path
+        previous=self.review or self._parked_review
+        self._grid_attempted=True
+        try:
+            detected=self.run_task(
+                "Альтернативне зчитування координат…" if alternative else "Зчитування координат…",
+                grid_path=path,hint="Підготовка PDF…",alternative=alternative,mgrs_context=mgrs_context)
+            if previous is not None:
+                counts={axis:sum(bool(values) or bool(detected.get("unsigned",{}).get(axis,{}).get(pos))
+                                 for pos,values in detected["pairs"][axis].items())
+                        for axis in ("x","y")}
+                edited=previous.coordinate_edits()
+                old_counts={axis:sum(bool(v.strip()) for v in edited[axis].values()) for axis in ("x","y")}
+                old_has_points=bool(previous.interior_points)
+                if min(counts.values())<3 and (
+                        any(counts[axis]<old_counts[axis] for axis in counts) or
+                        (old_has_points and not detected.get("geometry") and not all(counts.values()))):
+                    self.statusBar().showMessage(
+                        "Новий прохід не знайшов достатньо підписів. Попередній результат збережено.")
+                    return
+                title=tr("Замінити результат зчитування?")
+                counts_text=tr("Знайдено підписів: E {x}, N {y}." if detected.get("coordinate_mode")=="metres"
+                               else "Знайдено підписів: довготи {x}, широти {y}.").format(**counts)
+                message=tr("Новий результат замінить поточні координати й ручні правки.")
+                if previous.detected.get("control_points"):
+                    message=tr("Новий результат замінить координати сітки. Додані вручну точки збережуться.")
+                had_review_data=(any(old_counts.values()) or old_has_points
+                                 or bool(previous.detected.get("manual_anchors"))
+                                 or bool(previous.detected.get("grid_point_values"))
+                                 or bool(previous.detected.get("excluded_crossings"))
+                                 or bool(previous.crop_box or previous.legend_boxes))
+                if had_review_data and QMessageBox.question(self,title,counts_text+"\n\n"+message,
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                    return
+            if previous is not None and previous.detected.get("control_points"):
+                detected["control_points"]=list(previous.detected["control_points"])
             item=self.viewer.map_item
-            review=GridReview(detected,saved,self.pages,embedded=True,
+            review=GridReview(detected,parent=self.pages,embedded=True,
                               map_pixmap=item.pixmap() if item else None,
                               render_scale=self.viewer.render_scale)
-            if previous and previous[0]==path:
-                if previous[2] is not None and previous[2]!=review.epsg.currentData():
-                    review.select_crs(previous[2])
-            self.discard_parked_review()
             review.rejected.connect(self.close_review)
             review.export_requested.connect(self.export_from_review)
+            review.mgrs_square_requested.connect(self.read_with_mgrs_square)
+            source=previous.preview if previous is not None and previous.preview is not None else self.viewer
             center=None
-            if review.preview is not None and not self.viewer._fit:
-                center=self.viewer.mapToScene(self.viewer.viewport().rect().center())
+            if review.preview is not None and getattr(source,"manual_view",not self.viewer._fit):
+                center=source.mapToScene(source.viewport().rect().center())
                 review.preview.manual_view=True
-                review.preview.setTransform(self.viewer.transform())
+                review.preview.setTransform(source.transform())
             self.pages.addWidget(review)
+            if self.review is not None:
+                self.close_review()
+            self.discard_parked_review()
             self.show_review(review)
             if center is not None:
                 review.preview.centerOn(center)
         except GridReadingCancelled:
             self.statusBar().showMessage("Зчитування скасовано. PDF не змінено.")
         except Exception as error:
+            log_error("Coordinate reading failed", error)
             QMessageBox.critical(self,system_text("Не вдалося зчитати координати"),system_text(str(error)))
-
-    def remember_review(self,review):
-        detected=review.detected
-        self._last_grid_review=(self.pdf_path,review.coordinate_edits(),review.epsg.currentData(),
-                                dict(detected.get("manual_points",{})),dict(detected.get("manual_anchors",{})))
 
     def update_review_commands(self):
         cached=self._parked_review is not None and self.review is None
-        self.auto_grid_btn.setText("До перевірки" if cached else "Зчитати координати")
-        self.auto_grid_btn.setToolTip("Повернутися до перевірки без повторного OCR." if cached
-                                     else "Зчитати підписи координат і відкрити перевірку.")
-        self.auto_grid_btn.setEnabled(not self._active and self.pdf_path is not None and self.review is None)
-        self.reread_btn.setVisible(cached)
-        self.reread_btn.setEnabled(cached and not self._active)
+        self.auto_grid_btn.setText("Зчитати заново" if self._grid_attempted else "Зчитати координати")
+        self.auto_grid_btn.setToolTip(
+            "Розпізнати координати іншим способом. Правки зберігаються до підтвердження."
+            if self._grid_attempted else "Зчитати підписи координат і відкрити перевірку.")
+        self.auto_grid_btn.setEnabled(not self._active and self.pdf_path is not None)
+        self.manual_btn.setText("До перевірки" if cached else "Ручні точки")
+        self.manual_btn.setToolTip("Повернутися до перевірки без повторного OCR." if cached else "")
+        can_enter_manual=self.pdf_path is not None and self.review is None
+        self.manual_btn.setVisible(can_enter_manual)
+        self.manual_btn.setEnabled(can_enter_manual and not self._active)
 
     def show_review(self,review):
         self.review=review
@@ -727,13 +854,8 @@ class MainWindow(Captions,QMainWindow):
         self.update_review_commands()
         self.statusBar().showMessage("Перевірте координати перед експортом.")
 
-    def open_review_or_read(self):
-        if self._active or self.review is not None:
-            return
-        if self._parked_review is None:
-            self.export_auto_grid()
-        else:
-            self.show_review(self._parked_review)
+    def read_or_reread(self):
+        self.export_auto_grid(alternative=self._grid_attempted)
 
     def discard_parked_review(self):
         if self._parked_review is not None:
@@ -745,7 +867,7 @@ class MainWindow(Captions,QMainWindow):
         review=self.review
         if review is None or self._active:
             return
-        self.remember_review(review)
+        review.end_control_entry()
         if self.isFullScreen() and review._review_window_geometry is not None:
             review.toggle_review_fullscreen()
         self.review=None
@@ -756,13 +878,14 @@ class MainWindow(Captions,QMainWindow):
 
     def export_from_review(self):
         review=self.review
-        if review is None or self._active:
+        if review is None or self._active or review.control_entry is not None:
             return
         path=self.pdf_path
         detected=review.detected
+        allow_high_residual=review.allow_high_residual_export
+        review.allow_high_residual_export=False
         try:
             epsg=review.epsg.currentData()
-            self.remember_review(review)
             crop_box=review.crop_box
             legend_boxes=review.legend_boxes
             suffix="_auto_crop.tif" if crop_box else "_auto.tif"
@@ -779,11 +902,13 @@ class MainWindow(Captions,QMainWindow):
                     return
             info=self.run_task("Запис GeoTIFF…",
                                lambda:export_reviewed(path,output,detected,review.pairs,epsg,
-                                                      crop_box=crop_box,legend_boxes=legend_boxes))
+                                                      crop_box=crop_box,legend_boxes=legend_boxes,
+                                                      allow_high_residual=allow_high_residual))
         except GridReadingCancelled:
             self.statusBar().showMessage("Зчитування скасовано. PDF не змінено.")
             return
         except Exception as error:
+            log_error("GeoTIFF export failed", error)
             QMessageBox.critical(self,system_text("Не вдалося зберегти GeoTIFF"),system_text(str(error)))
             return
         try:

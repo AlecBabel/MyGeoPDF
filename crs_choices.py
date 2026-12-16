@@ -8,6 +8,7 @@ from .georef_export import LAMBERT_31
 
 KEY="MyGeoPDF/crs/exportHistory"
 BASIC=(4326,5561,4258,LAMBERT_31)
+METRIC_BASIC=(32635,32636,32637,5563,5564,LAMBERT_31)
 HISTORY_SIZE=20
 DISPLAY_HISTORY=4
 
@@ -29,7 +30,7 @@ def _history(settings):
             and type(row[1]) is int and row[1]>0]
 
 
-def ranked_crs(detected=None,*,settings=None):
+def ranked_crs(detected=None,*,settings=None,metric=False):
     """Document candidate first; actual export frequency, then recency; defaults last."""
     settings=QSettings() if settings is None else settings
     ranking=[]
@@ -45,7 +46,7 @@ def ranked_crs(detected=None,*,settings=None):
             recent+=1
             if recent>=DISPLAY_HISTORY:
                 break
-    for code in BASIC:
+    for code in METRIC_BASIC if metric else BASIC:
         add(code,"Базові варіанти")
     return ranking
 
