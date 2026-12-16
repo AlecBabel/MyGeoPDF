@@ -4,6 +4,7 @@ qgisMinimumVersion=4.0.3
 qgisMaximumVersion=4.99
 description=Automatically georeference PDF maps using their coordinate grids and export as GeoTIFF.
 version=0.2.1
+external_deps='PyMuPDF>=1.26.6' 'tesserocr>=2.13.0'
 author=Oleksandr Babelnyk
 email=o.babelnyk@ukr.net
 category=Raster
